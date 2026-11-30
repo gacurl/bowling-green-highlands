@@ -198,3 +198,79 @@ test("availability persistence failures return a safe recovery message", async (
     setDatabaseForTests(null);
   }
 });
+
+const explicitSchedule = {
+  date: "2026-06-14",
+  mode: "available",
+  startMinute: 600,
+  endMinute: 721,
+  sessionDurationMinutes: 30,
+  arrivalMinutes: [690, 600, 645],
+};
+
+test("saves, reopens, edits and blocks an explicit arrival schedule", async (t) => {
+  const database = await createTestDatabase();
+  setDatabaseForTests(database);
+  t.after(() => setDatabaseForTests(null));
+
+  const saved = await POST(createAvailabilityRequest(explicitSchedule));
+  assert.equal(saved.status, 200);
+  const reopened = await readOperatorAvailability(database);
+  assert.deepEqual(await saved.json(), { availability: reopened });
+  assert.deepEqual(reopened[explicitSchedule.date], {
+    mode: "available", startMinute: 600, durationMinutes: 121,
+    sessionDurationMinutes: 30, arrivalMinutes: [600, 645, 690],
+  });
+
+  const edited = await POST(createAvailabilityRequest({
+    ...explicitSchedule, sessionDurationMinutes: 21, arrivalMinutes: [620, 700],
+  }));
+  assert.equal(edited.status, 200);
+  const updated = (await readOperatorAvailability(database))[explicitSchedule.date];
+  assert.equal(updated.sessionDurationMinutes, 21);
+  assert.deepEqual(updated.arrivalMinutes, [620, 700]);
+
+  const blocked = await POST(createAvailabilityRequest({
+    date: explicitSchedule.date, mode: "unavailable",
+  }));
+  assert.equal(blocked.status, 200);
+  assert.deepEqual(await readOperatorAvailability(database), {
+    [explicitSchedule.date]: { mode: "unavailable" },
+  });
+});
+
+test("returns scheduling validation messages and preserves saved offers", async (t) => {
+  const database = await createTestDatabase();
+  setDatabaseForTests(database);
+  t.after(() => setDatabaseForTests(null));
+  assert.equal((await POST(createAvailabilityRequest(explicitSchedule))).status, 200);
+  const saved = await readOperatorAvailability(database);
+
+  for (const [change, message] of [
+    [{ startMinute: null }, /Start Time/],
+    [{ endMinute: 599 }, /End Time/],
+    [{ sessionDurationMinutes: 29.5 }, /Session Duration/],
+    [{ arrivalMinutes: [] }, /at least one arrival/],
+    [{ arrivalMinutes: [600, 629] }, /overlap/],
+    [{ arrivalMinutes: [700] }, /finish by End Time/],
+  ] as const) {
+    const response = await POST(createAvailabilityRequest({ ...explicitSchedule, ...change }));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, message);
+  }
+  assert.deepEqual(await readOperatorAvailability(database), saved);
+});
+
+test("keeps existing public hours available until cutover", async (t) => {
+  const database = await createTestDatabase();
+  setDatabaseForTests(database);
+  t.after(() => setDatabaseForTests(null));
+  await setOperatorDateAvailabilityWindow(explicitSchedule.date, 540, 120, database);
+
+  const response = await POST(createAvailabilityRequest(explicitSchedule));
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /public hours/);
+  assert.deepEqual((await readOperatorAvailability(database))[explicitSchedule.date], {
+    mode: "available", startMinute: 540, durationMinutes: 120,
+  });
+});

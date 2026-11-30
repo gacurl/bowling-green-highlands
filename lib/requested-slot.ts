@@ -25,7 +25,7 @@ function isTime(value: string) {
   return /^\d{2}:\d{2}$/.test(value);
 }
 
-function formatFarmLocalTime(time: string) {
+export function formatFarmLocalTime(time: string) {
   const [hourValue, minute] = time.split(":");
   const hour = Number(hourValue);
   const hourLabel = hour % 12 || 12;

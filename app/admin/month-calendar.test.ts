@@ -3,6 +3,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  ArrivalScheduleEditor,
   AVAILABILITY_DURATION_OPTIONS,
   buildCalendarWeeks,
   formatClockTime,
@@ -315,4 +316,34 @@ test("stops after an uncertain partial save and retries only unresolved dates", 
     confirmedDates: ["2026-11-02", "2026-11-03"],
     unresolvedDates: [],
   });
+});
+
+test("shows three primary schedule controls and previews default arrivals", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+  }));
+  const primary = markup.split("<details")[0];
+  assert.match(primary, /Start Time/);
+  assert.match(primary, /End Time/);
+  assert.match(primary, /Session Duration/);
+  assert.match(primary, /20 minutes/);
+  assert.match(primary, /30 minutes/);
+  assert.match(primary, /Custom/);
+  assert.match(markup, /<details[^>]*><summary[^>]*>Arrival options/);
+  assert.match(markup, /9:00 AM, 9:30 AM, 10:00 AM, 10:30 AM/);
+  assert.match(markup, /Save arrival schedule/);
+});
+
+test("reopens exact saved arrival times and handles midnight and custom duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute: 1320, durationMinutes: 120,
+      sessionDurationMinutes: 21, arrivalMinutes: [1327, 1419],
+    },
+  }));
+  assert.match(markup, /value="00:00"/);
+  assert.match(markup, /value="21"/);
+  assert.match(markup, /22:07, 23:39/);
+  assert.match(markup, /10:07 PM, 11:39 PM/);
 });

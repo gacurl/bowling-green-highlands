@@ -7,6 +7,7 @@ import {
   writeReservationRequests,
   type ReservationRequestRecord,
 } from "../../../lib/reservation-requests";
+import { setOperatorDateOfferedArrivals } from "../../../../lib/operator-availability";
 import RequestDetailPage from "./page";
 
 const acceptedRequest: ReservationRequestRecord = {
@@ -224,4 +225,39 @@ test("Admin captures missing duration without blocking independent decline", asy
   assert.match(historicalMarkup, /Session duration<\/dt><dd>30 minutes/);
   assert.doesNotMatch(historicalMarkup, /Accept request/);
   assert.doesNotMatch(historicalMarkup, /Decline request/);
+});
+
+test("pending detail distinguishes changed offers from accepted overlaps and keeps decline available", async (t) => {
+  const flag = process.env.BGH_TEST_PUBLIC_ARRIVALS;
+  process.env.BGH_TEST_PUBLIC_ARRIVALS = "1";
+  setDatabaseForTests(await createTestDatabase());
+  t.after(() => {
+    setDatabaseForTests(null);
+    restoreEnvironmentValue("BGH_TEST_PUBLIC_ARRIVALS", flag);
+  });
+  const requestDate = "2026-06-16";
+  await writeReservationRequests([
+    pendingRequest,
+    { ...acceptedRequest, requestedDates: `${requestDate} 09:15 to 09:45` },
+  ]);
+  const offered = {
+    date: requestDate, startMinute: 540, endMinute: 660,
+    sessionDurationMinutes: 30, arrivalMinutes: [540, 570],
+  };
+  const render = async () => renderToStaticMarkup(await RequestDetailPage({
+    params: Promise.resolve({ requestId: pendingRequest.id }),
+  }));
+
+  await setOperatorDateOfferedArrivals({ ...offered, sessionDurationMinutes: 20 });
+  const stale = await render();
+  assert.match(stale, /The original arrival is no longer offered/);
+  assert.match(stale, /Restore the original arrival and duration/);
+  assert.match(stale, /Decline request/);
+  assert.doesNotMatch(stale, /Accept request|Another accepted request overlaps/);
+
+  await setOperatorDateOfferedArrivals(offered);
+  const conflicting = await render();
+  assert.match(conflicting, /Another accepted request overlaps this time/);
+  assert.match(conflicting, /Decline request/);
+  assert.doesNotMatch(conflicting, /Accept request|The original arrival is no longer offered/);
 });

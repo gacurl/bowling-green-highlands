@@ -71,15 +71,38 @@ The UI and backend must never infer hidden availability from unrelated actions.
 
 ## Date-level simplicity is intentional
 
-The MVP uses one operator-controlled availability record per date. An available
-date has one explicit time window used to validate preferred-time requests.
+The MVP uses one operator-controlled availability record per date. The current
+reservation flow validates preferred times against legacy operating windows.
+Those windows do not imply specific arrivals or a visit duration.
 
-A time window does not generate bookable slots, reserve capacity, confirm a
-reservation, or automatically reduce availability.
+The explicit arrival model stores an operating window, one session duration,
+and the arrival times the owner chooses to offer. Owners can enter times
+individually or generate a list from their window. Generated arrivals are
+spaced by the session duration by default, and owners can choose a longer
+interval. Every session must fit within the window without overlapping
+another offered session.
+
+The public flow will use explicit offers after the integrated cutover.
+Owners must configure dates they intend to offer. Blocked dates and dates
+without configured offers will be unavailable in that flow. Offered arrivals
+allow guests to submit requests. A request does not reserve capacity or confirm
+a reservation. Accepted session intervals determine which offers conflict.
+
+During isolated integration tests, one test-only switch enables offered-arrival
+submission and offer checks at acceptance together. Hosted operation retains
+the legacy path until a separately approved cutover.
+
+Before cutover, inventory future legacy windows in farm-local dates and have
+the owner choose the arrivals and session duration for each date, or explicitly
+block it. Apply those reviewed choices during a coordinated cutover while
+legacy writes and submissions are paused. Verify that every future legacy date
+has been reconciled before opening the new flow. Acceptance of a changed offer
+requires restoring the requested arrival and duration, or declining and asking
+the guest to submit a new request. Existing accepted sessions retain their
+saved intervals and payment state.
 
 The system intentionally avoids:
 
-- automatic slot-generation workflows
 - recurring scheduling
 - drag-and-drop calendars
 - advanced scheduling rules

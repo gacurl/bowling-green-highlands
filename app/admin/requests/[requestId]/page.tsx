@@ -8,7 +8,10 @@ import {
   getReservationRequestStatusBadgeClass,
   getReservationRequestStatusLabel,
 } from "../../../lib/reservation-request-status";
-import { readReservationRequests } from "../../../lib/reservation-requests";
+import {
+  getPendingRequestAcceptanceAvailability,
+  readReservationRequests,
+} from "../../../lib/reservation-requests";
 import { getStripeCheckoutConfig } from "../../../lib/stripe-config";
 
 type RequestDetailPageProps = {
@@ -24,6 +27,7 @@ export default async function RequestDetailPage({
   const resolvedSearchParams = searchParams ? await searchParams : {};
   const errorMessage = getRequestStatusErrorMessage(resolvedSearchParams.error);
   const reservationRequests = await readReservationRequests();
+  const request = reservationRequests.find((record) => record.id === requestId);
   const checkoutReadiness = getCheckoutReadiness({
     appUrl: process.env.NEXT_PUBLIC_APP_URL,
     hasStripeConfig: getStripeCheckoutConfig() !== null,
@@ -34,9 +38,13 @@ export default async function RequestDetailPage({
     checkoutReadiness,
   );
 
-  if (!requestDetail) {
+  if (!request || !requestDetail) {
     notFound();
   }
+
+  const availability = await getPendingRequestAcceptanceAvailability(request);
+  const acceptanceIssue = getRequestStatusErrorMessage(availability);
+  const canAccept = requestDetail.canAccept && !acceptanceIssue;
 
   return (
     <PageShell
@@ -44,9 +52,11 @@ export default async function RequestDetailPage({
       title="Reservation request"
       description={
         requestDetail.status === "pending"
-          ? requestDetail.canAccept
-            ? "Review this pending request and choose one action."
-            : "Review this pending request. It needs a reliable date and start time before it can be accepted."
+          ? acceptanceIssue
+            ? "Review the original request and resolve the availability issue."
+            : requestDetail.canAccept
+              ? "Review this pending request and choose one action."
+              : "Review this pending request. It needs a reliable date and start time before it can be accepted."
           : "Request details. This request status is already set."
       }
       action={
@@ -71,7 +81,12 @@ export default async function RequestDetailPage({
       <article className="rounded-3xl border border-[#D8CDBA] bg-[#FDF8EF] p-4 shadow-sm sm:p-6">
         {requestDetail.status === "pending" ? (
           <p className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800">
-            {requestDetail.canAccept
+            {acceptanceIssue ? (
+              <>
+                <span className="block">{acceptanceIssue.title}</span>
+                <span>{acceptanceIssue.body}</span>
+              </>
+            ) : requestDetail.canAccept
               ? "Needs action: accept or decline this request."
               : "Needs action: this request cannot be accepted without a reliable date and start time."}
           </p>
@@ -128,7 +143,7 @@ export default async function RequestDetailPage({
             <dd>{requestDetail.id}</dd>
           </div>
         </dl>
-        {errorMessage ? (
+        {errorMessage && resolvedSearchParams.error !== availability ? (
           <p
             role="alert"
             className="mt-4 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
@@ -158,7 +173,7 @@ export default async function RequestDetailPage({
         ) : null}
         {requestDetail.status === "pending" ? (
           <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
-            {requestDetail.canAccept ? (
+            {canAccept ? (
               <form
                 action={`/admin/requests/${requestDetail.id}/status`}
                 method="post"
@@ -194,12 +209,12 @@ export default async function RequestDetailPage({
                   Accept request
                 </button>
               </form>
-            ) : (
+            ) : !acceptanceIssue ? (
               <p className="w-full rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
                 Acceptance is unavailable because this request does not have a
                 reliable date and start time.
               </p>
-            )}
+            ) : null}
             <form
               action={`/admin/requests/${requestDetail.id}/status`}
               method="post"

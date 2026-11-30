@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReservePage from "../page";
+import { getPublicArrivalOptions, isPublicArrivalSelectionEnabled } from "../../../lib/public-arrivals";
 import nodemailer from "nodemailer";
 import {
   setDatabaseForTests,
@@ -21,10 +24,12 @@ import {
   createReservationRequestRecord,
   readReservationRequests,
   updateReservationRequestStatus,
+  writeReservationRequests,
 } from "../../lib/reservation-requests";
 import {
   setOperatorDateAvailability,
   setOperatorDateAvailabilityWindow,
+  setOperatorDateOfferedArrivals,
 } from "../../../lib/operator-availability";
 
 type SentEmail = {
@@ -701,3 +706,187 @@ test(
     }),
   ),
 );
+
+const offeredSchedule = {
+  date: TEST_DATE,
+  startMinute: 600,
+  endMinute: 720,
+  sessionDurationMinutes: 30,
+  arrivalMinutes: [600, 630, 660, 690],
+};
+
+function withOfferedFlow(runTest: (database: DatabaseAccess) => Promise<void>) {
+  return withAvailabilityStore(async (database) => {
+    await withEnvironment(async () => {
+      const oldFlag = process.env.BGH_TEST_PUBLIC_ARRIVALS;
+      process.env.BGH_TEST_PUBLIC_ARRIVALS = "1";
+      try {
+        await runTest(database);
+      } finally {
+        if (oldFlag === undefined) delete process.env.BGH_TEST_PUBLIC_ARRIVALS;
+        else process.env.BGH_TEST_PUBLIC_ARRIVALS = oldFlag;
+      }
+    })();
+  });
+}
+
+async function publicOptions() {
+  return getPublicArrivalOptions(process.env.CONFIRMATION_COOKIE_SECRET!);
+}
+
+test("the offered flow stays dormant outside test mode even with the test flag", () => {
+  const previous = process.env.NODE_ENV;
+  const oldFlag = process.env.BGH_TEST_PUBLIC_ARRIVALS;
+  setNodeEnv("production");
+  process.env.BGH_TEST_PUBLIC_ARRIVALS = "1";
+  try {
+    assert.equal(isPublicArrivalSelectionEnabled(), false);
+  } finally {
+    setNodeEnv(previous);
+    if (oldFlag === undefined) delete process.env.BGH_TEST_PUBLIC_ARRIVALS;
+    else process.env.BGH_TEST_PUBLIC_ARRIVALS = oldFlag;
+  }
+});
+
+test("public availability excludes blocked, legacy-only and fully occupied dates", withOfferedFlow(async () => {
+  await setOperatorDateOfferedArrivals(offeredSchedule);
+  await setOperatorDateAvailability("2026-06-15", "unavailable");
+  await setOperatorDateAvailability("2026-06-16", "available");
+  await setOperatorDateOfferedArrivals({ ...offeredSchedule, date: "2026-06-17", arrivalMinutes: [600] });
+
+  // Model reservations accepted before the offered-arrival cutover.
+  await writeReservationRequests(
+    [`${TEST_DATE} 10:15 to 11:00`, "2026-06-17 10:00 to 10:30"].map(
+      (requestedDates, index) => ({
+        id: `legacy-accepted-${index}`, status: "accepted",
+        createdAt: "2026-06-01T12:00:00Z", eventType: "farm_stay",
+        guestEmail: "other@example.com", guestName: "Other Guest",
+        requestNotes: "", requestedDates,
+      }),
+    ),
+  );
+
+  const options = await publicOptions();
+  assert.deepEqual(options.map(({ date, arrivals }) => ({
+    date, labels: arrivals.map(({ label }) => label),
+  })), [{ date: TEST_DATE, labels: ["11:00 AM", "11:30 AM"] }]);
+
+  const markup = renderToStaticMarkup(await ReservePage({ searchParams: Promise.resolve({}) }));
+  assert.match(markup, /<legend[^>]*>Choose a date and arrival time/);
+  assert.match(markup, /<label for="requestedDate"[^>]*>Date/);
+  assert.match(markup, /<select id="requestedDate" name="requestedDate" required/);
+  assert.doesNotMatch(markup, /type="time"|preferredTime|value="2026-06-1[567]"/);
+}));
+
+test("two guests can request the same arrival and retain server-owned snapshots", withOfferedFlow(async () => {
+  await setOperatorDateOfferedArrivals(offeredSchedule);
+  const [{ arrivals }] = await publicOptions();
+  const sentEmails: SentEmail[] = [];
+  mockEmailTransport(sentEmails);
+
+  const responses = await Promise.all(["first", "second"].map((name) =>
+    POST(createReservationRequest({
+      guestEmail: `${name}@example.com`,
+      arrival: arrivals[0].value,
+      sessionDurationMinutes: "480",
+    })),
+  ));
+  assert.deepEqual(responses.map(readRedirectPath), ["/confirmation", "/confirmation"]);
+  assert.ok(responses.every((response) => response.status === 303 && response.headers.has("set-cookie")));
+  assert.equal(sentEmails.length, 2);
+  await setOperatorDateAvailability(TEST_DATE, "unavailable");
+  const stored = await readReservationRequests();
+  assert.equal(stored.length, 2);
+  for (const request of stored) {
+    assert.equal(request.status, "pending");
+    assert.equal(request.requestedDates, `${TEST_DATE} 10:00`);
+    assert.equal(request.sessionDate, TEST_DATE);
+    assert.equal(request.sessionStartMinute, 600);
+    assert.equal(request.sessionDurationMinutes, 30);
+  }
+}));
+
+test("rejects forged, cross-date, removed and stale-duration selections", withOfferedFlow(async () => {
+  await setOperatorDateOfferedArrivals(offeredSchedule);
+  const otherDate = "2026-06-15";
+  await setOperatorDateOfferedArrivals({ ...offeredSchedule, date: otherDate });
+  const [{ arrivals }] = await publicOptions();
+  const sentEmails: SentEmail[] = [];
+  mockEmailTransport(sentEmails);
+  const firstChoice = arrivals[0].value;
+
+  await setOperatorDateOfferedArrivals({ ...offeredSchedule, arrivalMinutes: [630, 660, 690] });
+  const removed = await POST(createReservationRequest({ arrival: firstChoice }));
+  assert.equal(readRedirectPath(removed), "/reserve?error=arrival");
+
+  await setOperatorDateOfferedArrivals({ ...offeredSchedule, sessionDurationMinutes: 20 });
+  const staleSelections: Record<string, string>[] = [
+    { arrival: firstChoice },
+    { arrival: firstChoice.replace("600.30.", "600.20.") },
+    { arrival: firstChoice.replace("600.", "601.") },
+    { arrival: firstChoice, requestedDate: otherDate },
+    { arrival: "10:00" },
+  ];
+  for (const fields of staleSelections) {
+    const response = await POST(createReservationRequest(fields));
+    assert.equal(readRedirectPath(response), "/reserve?error=arrival");
+    assert.equal(response.headers.get("set-cookie"), null);
+  }
+  assert.deepEqual(await readReservationRequests(), []);
+  assert.equal(sentEmails.length, 0);
+}));
+
+for (const change of ["duration", "acceptance"] as const) {
+  test(`submission waits for a concurrent ${change} and revalidates after the date lock`,
+    withOfferedFlow(async (database) => {
+      await setOperatorDateOfferedArrivals(offeredSchedule);
+      const [{ arrivals }] = await publicOptions();
+      const pending = await createReservationRequestRecord({
+        eventType: "farm_stay", guestEmail: "other@example.com", guestName: "Other Guest",
+        requestNotes: "", requestedDates: `${TEST_DATE} 10:00 to 10:30`,
+      });
+      const sentEmails: SentEmail[] = [];
+      mockEmailTransport(sentEmails);
+
+      let observeLockAttempt!: () => void;
+      const lockAttempt = new Promise<void>((resolve) => { observeLockAttempt = resolve; });
+      const observedDatabase: DatabaseAccess = {
+        query: database.query.bind(database),
+        transaction: (operation) => database.transaction((client) => operation({
+          query(text, values) {
+            if (text.includes("pg_advisory_xact_lock")) observeLockAttempt();
+            return client.query(text, values);
+          },
+        })),
+      };
+
+      let submission!: Promise<Response>;
+      await database.transaction(async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 261))", [TEST_DATE]);
+        const lockedDatabase: DatabaseAccess = {
+          query: client.query,
+          transaction: (operation) => operation(client),
+        };
+        setDatabaseForTests(observedDatabase);
+        submission = POST(createReservationRequest({ arrival: arrivals[0].value }));
+        await Promise.race([
+          lockAttempt,
+          submission.then(() => { throw new Error("Submission bypassed the date lock"); }),
+        ]);
+        if (change === "duration") {
+          await setOperatorDateOfferedArrivals({
+            ...offeredSchedule, sessionDurationMinutes: 20,
+          }, lockedDatabase);
+        } else {
+          assert.equal(
+            await updateReservationRequestStatus(pending.id, "accepted", lockedDatabase),
+            "updated",
+          );
+        }
+      });
+      assert.equal(readRedirectPath(await submission), "/reserve?error=arrival");
+      assert.equal(sentEmails.length, 0);
+      assert.deepEqual((await readReservationRequests()).map(({ id }) => id), [pending.id]);
+    }),
+  );
+}

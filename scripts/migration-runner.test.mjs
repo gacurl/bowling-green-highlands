@@ -553,7 +553,7 @@ test("database-scoped target ignores session and role spoofing", async (t) => {
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    6,
+    7,
   );
 });
 
@@ -577,6 +577,7 @@ test("confirmed Production target applies migrations", async (t) => {
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
     "0006_reservation_duration_conflicts.sql",
+    "0007_operator_offered_arrivals.sql",
   ]);
   await assertEffectiveRuntimePrivileges(
     environment.pool,
@@ -598,6 +599,7 @@ test("availability windows migration backfills and constrains legacy rows", asyn
       "0004_stripe_checkout_session_guard.sql",
       "0005_reservation_session_intervals.sql",
       "0006_reservation_duration_conflicts.sql",
+      "0007_operator_offered_arrivals.sql",
     ],
   );
 
@@ -1740,6 +1742,60 @@ test("reservation duration conflict migration rejects existing accepted overlaps
   );
 });
 
+test("explicit arrivals preserve legacy rows and enforce one canonical schedule", async (t) => {
+  const environment = await createMigrationEnvironment();
+  t.after(environment.cleanup);
+  const migrations = await loadMigrations();
+  for (const migration of migrations.slice(0, 6)) {
+    await environment.pool.query(migration.sql);
+  }
+
+  await environment.pool.query(`
+    INSERT INTO operator_availability (availability_date, mode, start_minute, duration_minutes)
+    VALUES ('2026-06-14', 'available', 540, 120),
+           ('2026-06-15', 'unavailable', NULL, NULL)
+  `);
+  await environment.pool.query(migrations[6].sql);
+  const { rows } = await environment.pool.query(`
+    SELECT mode, start_minute, duration_minutes, arrival_minutes, session_duration_minutes
+    FROM operator_availability ORDER BY availability_date
+  `);
+  assert.deepEqual(rows, [
+    { mode: "available", start_minute: 540, duration_minutes: 120,
+      arrival_minutes: null, session_duration_minutes: null },
+    { mode: "unavailable", start_minute: null, duration_minutes: null,
+      arrival_minutes: null, session_duration_minutes: null },
+  ]);
+
+  const save = (arrivals, duration) => environment.pool.query(`
+    UPDATE operator_availability
+    SET duration_minutes = 501, arrival_minutes = $1, session_duration_minutes = $2
+    WHERE availability_date = '2026-06-14'
+  `, [arrivals, duration]);
+
+  for (const [arrivals, duration] of [
+    [null, 21], [[540], null], [[540], 19], [[540], 481],
+    [[], 21], [[null], 21], [[[540], [561]], 21], [[539], 21],
+    [[540, 540], 21], [[540, 560], 21], [[561, 540], 21], [[1021], 21],
+  ]) {
+    await assert.rejects(save(arrivals, duration), { code: "23514" });
+  }
+
+  await save([540, 561, 1020], 21);
+  await assert.rejects(environment.pool.query(`
+    UPDATE operator_availability SET mode = 'unavailable'
+    WHERE availability_date = '2026-06-14'
+  `), { code: "23514" });
+
+  const stored = await environment.pool.query(`
+    SELECT duration_minutes, arrival_minutes, session_duration_minutes
+    FROM operator_availability WHERE availability_date = '2026-06-14'
+  `);
+  assert.deepEqual(stored.rows, [
+    { duration_minutes: 501, arrival_minutes: [540, 561, 1020], session_duration_minutes: 21 },
+  ]);
+});
+
 test("migration and runtime roles must be distinct", async (t) => {
   const environment = await createMigrationEnvironment({
     branchMarker: TEST_PRODUCTION_BRANCH_ID,
@@ -1891,6 +1947,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
     "0006_reservation_duration_conflicts.sql",
+    "0007_operator_offered_arrivals.sql",
   ]);
   assert.deepEqual(results[1], [
     "0001_durable_persistence.sql",
@@ -1899,6 +1956,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
     "0006_reservation_duration_conflicts.sql",
+    "0007_operator_offered_arrivals.sql",
   ]);
   await environment.pool.query(`
     GRANT ALL PRIVILEGES
@@ -1924,7 +1982,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    6,
+    7,
   );
   await assertEffectiveRuntimePrivileges(
     environment.pool,
@@ -2003,7 +2061,7 @@ test("changed migration checksums fail without changing applied state", async (t
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    6,
+    7,
   );
 });
 

@@ -170,6 +170,11 @@ export function getRequestStatusErrorMessage(
         title: "This request status is already set.",
         body: "No status change was saved. Go back to admin to review the current request list.",
       };
+    case "offer_changed":
+      return {
+        title: "The original arrival is no longer offered.",
+        body: "Restore the original arrival and duration, or decline and ask the guest to send a new request.",
+      };
     case "slot_conflict":
       return {
         title: "Another accepted request overlaps this time.",

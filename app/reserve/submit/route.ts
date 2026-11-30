@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { validatePreferredTimeRequest } from "../../../lib/reserve-example-availability";
+import {
+  isPublicArrivalSelectionEnabled,
+  submitOfferedArrivalRequest,
+} from "../../../lib/public-arrivals";
 import { normalizeEventType } from "../../lib/event-type";
 import { createReservationRequestRecord } from "../../lib/reservation-requests";
 import {
@@ -47,19 +51,19 @@ export async function POST(request: Request) {
     const guestEmail = readRequiredString(formData, "guestEmail");
     const eventType = readRequiredString(formData, "eventType");
     const requestedDate = readRequiredString(formData, "requestedDate");
-    const preferredTime = readRequiredString(formData, "preferredTime");
+    const offeredArrivals = isPublicArrivalSelectionEnabled();
+    const selectedTime = readRequiredString(formData, offeredArrivals ? "arrival" : "preferredTime");
     const requestNotes = readOptionalString(formData, "requestNotes");
 
     if (!isValidEmail(guestEmail)) {
       throw new Error("Invalid email address");
     }
 
-    const requestedDates = await validatePreferredTimeRequest(
-      requestedDate,
-      preferredTime,
-    );
+    const legacyRequestedDates = offeredArrivals
+      ? null
+      : await validatePreferredTimeRequest(requestedDate, selectedTime);
 
-    if (!requestedDates) {
+    if (!offeredArrivals && !legacyRequestedDates) {
       throw new Error("Invalid preferred time request");
     }
 
@@ -78,14 +82,24 @@ export async function POST(request: Request) {
       );
     }
 
+    const guest = { eventType: normalizedEventType, guestEmail, guestName, requestNotes };
+    let requestedDates: string;
+
     try {
-      await createReservationRequestRecord({
-        eventType: normalizedEventType,
-        guestEmail,
-        guestName,
-        requestNotes,
-        requestedDates,
-      });
+      if (legacyRequestedDates) {
+        const record = await createReservationRequestRecord({
+          ...guest, requestedDates: legacyRequestedDates,
+        });
+        requestedDates = record.requestedDates;
+      } else {
+        const record = await submitOfferedArrivalRequest(
+          requestedDate, selectedTime, confirmationCookieSecret, guest,
+        );
+        if (!record) {
+          return NextResponse.redirect(new URL("/reserve?error=arrival", request.url), { status: 303 });
+        }
+        requestedDates = record.requestedDates;
+      }
     } catch {
       return NextResponse.redirect(
         new URL(PERSISTENCE_ERROR_QUERY, request.url),

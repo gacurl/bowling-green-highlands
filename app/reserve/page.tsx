@@ -2,6 +2,12 @@ import {
   getReserveDateOptions,
   PREFERRED_TIME_INCREMENT_MINUTES,
 } from "../../lib/reserve-example-availability";
+import {
+  getPublicArrivalOptions,
+  isPublicArrivalSelectionEnabled,
+} from "../../lib/public-arrivals";
+import { getConfirmationCookieSecret } from "../lib/confirmation-state";
+import { ArrivalSelection } from "./arrival-selection";
 import { EVENT_TYPE_OPTIONS } from "../lib/event-type";
 import { getReserveErrorMessage } from "../lib/operational-error-messages";
 import { PageShell } from "../components/page-shell";
@@ -35,15 +41,22 @@ function formatTimeLabel(totalMinutes: number) {
 
 export default async function ReservePage({ searchParams }: ReservePageProps) {
   const params = await searchParams;
-  const errorMessage = getReserveErrorMessage(params.error);
-  const availableDates = await getReserveDateOptions();
-  const hasSelectableDates = availableDates.length > 0;
+  const offeredArrivals = isPublicArrivalSelectionEnabled();
+  const errorMessage = offeredArrivals && params.error === "arrival"
+    ? { title: "That arrival is no longer available.", body: "Choose a date and arrival time again." }
+    : getReserveErrorMessage(params.error);
+  const signingSecret = offeredArrivals ? getConfirmationCookieSecret() : null;
+  const offeredDates = signingSecret ? await getPublicArrivalOptions(signingSecret) : [];
+  const availableDates = offeredArrivals ? [] : await getReserveDateOptions();
+  const hasSelectableDates = offeredDates.length > 0 || availableDates.length > 0;
 
   return (
     <PageShell
       eyebrow="Reservation Request"
       title="Check availability, then send a reservation request."
-      description="Pick an available date and preferred start time, then send your request. This is a request only."
+      description={offeredArrivals
+        ? "Choose a date and arrival time, then send your request. We’ll review it before confirming."
+        : "Pick an available date and preferred start time, then send your request. This is a request only."}
       action={
         <p className="text-sm text-[#5F604E]">
           We review requests and follow up directly.
@@ -65,79 +78,87 @@ export default async function ReservePage({ searchParams }: ReservePageProps) {
           method="post"
           className="space-y-5 rounded-3xl border border-[#D8CDBA] bg-[#FDF8EF] p-4 shadow-sm sm:p-6"
         >
-          <fieldset className="space-y-4">
-            <div className="space-y-1">
-              <p className="text-sm font-medium text-[#6F745A]">
-                Current availability
-              </p>
-              <legend className="text-lg font-semibold text-[#2B2922]">
-                Choose an available date
-              </legend>
-              <p className="text-sm text-[#5F604E]">
-                Each date shows the time window set by Bowling Green Highlands.
-              </p>
-            </div>
-            <div className="space-y-3">
-              {hasSelectableDates ? (
-                availableDates.map((dateOption) => (
-                  <label
-                    key={dateOption.date}
-                    className="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-green-300 bg-green-50 px-4 py-3 text-sm text-stone-900 transition hover:border-green-600 has-[:checked]:border-[#D6A84F] has-[:checked]:bg-green-100"
-                  >
-                    <span className="flex items-center gap-3">
-                      <input
-                        type="radio"
-                        name="requestedDate"
-                        value={dateOption.date}
-                        required
-                        className="h-4 w-4 border-green-300 text-[#D6A84F] focus:ring-[#D6A84F]"
-                      />
-                      <span>
-                        <span className="block font-medium">
-                          {formatDateLabel(dateOption.date)}
+          {offeredArrivals ? (
+            <ArrivalSelection dates={offeredDates.map((day) => ({
+              ...day, label: formatDateLabel(day.date),
+            }))} />
+          ) : (
+            <>
+              <fieldset className="space-y-4">
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-[#6F745A]">
+                    Current availability
+                  </p>
+                  <legend className="text-lg font-semibold text-[#2B2922]">
+                    Choose an available date
+                  </legend>
+                  <p className="text-sm text-[#5F604E]">
+                    Each date shows the time window set by Bowling Green Highlands.
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  {hasSelectableDates ? (
+                    availableDates.map((dateOption) => (
+                      <label
+                        key={dateOption.date}
+                        className="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-green-300 bg-green-50 px-4 py-3 text-sm text-stone-900 transition hover:border-green-600 has-[:checked]:border-[#D6A84F] has-[:checked]:bg-green-100"
+                      >
+                        <span className="flex items-center gap-3">
+                          <input
+                            type="radio"
+                            name="requestedDate"
+                            value={dateOption.date}
+                            required
+                            className="h-4 w-4 border-green-300 text-[#D6A84F] focus:ring-[#D6A84F]"
+                          />
+                          <span>
+                            <span className="block font-medium">
+                              {formatDateLabel(dateOption.date)}
+                            </span>
+                            <span className="block text-[#5F604E]">
+                              {formatTimeLabel(dateOption.startMinute)} to{" "}
+                              {formatTimeLabel(dateOption.endMinute)}
+                            </span>
+                          </span>
                         </span>
-                        <span className="block text-[#5F604E]">
-                          {formatTimeLabel(dateOption.startMinute)} to{" "}
-                          {formatTimeLabel(dateOption.endMinute)}
-                        </span>
-                      </span>
-                    </span>
-                    <span>Available</span>
-                  </label>
-                ))
-              ) : (
-                <p
-                  id="no-available-dates-note"
-                  className="rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-600"
+                        <span>Available</span>
+                      </label>
+                    ))
+                  ) : (
+                    <p
+                      id="no-available-dates-note"
+                      className="rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-600"
+                    >
+                      No dates are currently available to request. Please contact
+                      us.
+                    </p>
+                  )}
+                </div>
+              </fieldset>
+              <div className="space-y-2">
+                <label
+                  htmlFor="preferredTime"
+                  className="block text-sm font-medium text-[#2B2922]"
                 >
-                  No dates are currently available to request. Please contact
-                  us.
+                  Preferred start time
+                </label>
+                <input
+                  id="preferredTime"
+                  name="preferredTime"
+                  type="time"
+                  step={PREFERRED_TIME_INCREMENT_MINUTES * 60}
+                  required
+                  disabled={!hasSelectableDates}
+                  aria-describedby="preferred-time-note"
+                  className="w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:bg-stone-100 disabled:text-stone-500"
+                />
+                <p id="preferred-time-note" className="text-sm text-[#5F604E]">
+                  Times are shown in Eastern Time. Choose a time within the selected
+                  date’s window in 15-minute increments.
                 </p>
-              )}
-            </div>
-          </fieldset>
-          <div className="space-y-2">
-            <label
-              htmlFor="preferredTime"
-              className="block text-sm font-medium text-[#2B2922]"
-            >
-              Preferred start time
-            </label>
-            <input
-              id="preferredTime"
-              name="preferredTime"
-              type="time"
-              step={PREFERRED_TIME_INCREMENT_MINUTES * 60}
-              required
-              disabled={!hasSelectableDates}
-              aria-describedby="preferred-time-note"
-              className="w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:bg-stone-100 disabled:text-stone-500"
-            />
-            <p id="preferred-time-note" className="text-sm text-[#5F604E]">
-              Times are shown in Eastern Time. Choose a time within the selected
-              date’s window in 15-minute increments.
-            </p>
-          </div>
+              </div>
+            </>
+          )}
           <div className="space-y-2">
             <label
               htmlFor="guestName"

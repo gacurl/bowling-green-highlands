@@ -120,6 +120,7 @@ export async function POST(request: Request, { params }: StatusRouteProps) {
   }
 
   if (
+    updateResult === "offer_changed" ||
     updateResult === "session_duration_required" ||
     updateResult === "session_interval_unavailable" ||
     updateResult === "invalid_session_duration"
