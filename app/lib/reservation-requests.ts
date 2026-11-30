@@ -240,13 +240,16 @@ async function readReservationRequestRows(database: DatabaseQueryable) {
   return result.rows.map(toReservationRequestRecord);
 }
 
-function isAcceptedSlotConstraintError(error: unknown) {
+function isAcceptedReservationConflictError(error: unknown) {
   return (
     error instanceof Error &&
     "code" in error &&
-    error.code === "23505" &&
     "constraint" in error &&
-    error.constraint === "reservation_requests_one_accepted_exact_slot"
+    ((error.code === "23505" &&
+      error.constraint === "reservation_requests_one_accepted_exact_slot") ||
+      (error.code === "23P01" &&
+        error.constraint ===
+          "reservation_requests_no_accepted_session_overlap"))
   );
 }
 
@@ -398,7 +401,6 @@ export async function updateReservationRequestStatus(
   try {
     return await getDatabase(database).transaction(async (client) => {
       const requestResult = await client.query<{
-        requested_start_key: string;
         session_date: string | null;
         session_duration_minutes: number | null;
         session_start_minute: number | null;
@@ -406,7 +408,6 @@ export async function updateReservationRequestStatus(
       }>(
         `
           SELECT
-            requested_start_key,
             session_date::text AS session_date,
             session_duration_minutes,
             session_start_minute,
@@ -456,9 +457,19 @@ export async function updateReservationRequestStatus(
           return "invalid_session_duration";
         }
 
+        const sessionDuration =
+          request.session_duration_minutes ?? suppliedDuration;
+
+        if (sessionDuration === undefined) {
+          return "session_duration_required";
+        }
+
+        const sessionEndMinute =
+          request.session_start_minute + sessionDuration;
+
         await client.query(
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 261))",
-          [request.requested_start_key],
+          [request.session_date],
         );
         const conflict = await client.query(
           `
@@ -466,10 +477,17 @@ export async function updateReservationRequestStatus(
             FROM reservation_requests
             WHERE id <> $1
               AND status = 'accepted'
-              AND requested_start_key = $2
+              AND session_date = $2
+              AND session_start_minute < $4
+              AND $3 < session_start_minute + session_duration_minutes
             LIMIT 1
           `,
-          [requestId, request.requested_start_key],
+          [
+            requestId,
+            request.session_date,
+            request.session_start_minute,
+            sessionEndMinute,
+          ],
         );
 
         if (conflict.rows.length > 0) {
@@ -511,7 +529,7 @@ export async function updateReservationRequestStatus(
       return "updated";
     });
   } catch (error) {
-    if (isAcceptedSlotConstraintError(error)) {
+    if (isAcceptedReservationConflictError(error)) {
       return "slot_conflict";
     }
 

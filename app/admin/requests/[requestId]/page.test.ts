@@ -150,9 +150,10 @@ test("Admin captures missing duration without blocking independent decline", asy
     id: "unresolved-id",
     requestedDates: "Call to arrange a date",
   };
-  const acceptedIncompleteRequest: ReservationRequestRecord = {
+  const historicalAcceptedRequest: ReservationRequestRecord = {
     ...pendingDurationRequest,
-    id: "accepted-incomplete-id",
+    id: "historical-accepted-id",
+    sessionDurationMinutes: 30,
     status: "accepted",
   };
   const database = await createTestDatabase();
@@ -161,7 +162,7 @@ test("Admin captures missing duration without blocking independent decline", asy
   await writeReservationRequests([
     pendingDurationRequest,
     unresolvedRequest,
-    acceptedIncompleteRequest,
+    historicalAcceptedRequest,
   ]);
   t.after(() => {
     setDatabaseForTests(null);
@@ -217,10 +218,10 @@ test("Admin captures missing duration without blocking independent decline", asy
   );
 
   const historicalMarkup = await renderRequestPage(
-    acceptedIncompleteRequest.id,
+    historicalAcceptedRequest.id,
   );
 
-  assert.match(historicalMarkup, /Session duration<\/dt><dd>Not recorded/);
+  assert.match(historicalMarkup, /Session duration<\/dt><dd>30 minutes/);
   assert.doesNotMatch(historicalMarkup, /Accept request/);
   assert.doesNotMatch(historicalMarkup, /Decline request/);
 });

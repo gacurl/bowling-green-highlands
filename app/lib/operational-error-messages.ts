@@ -172,8 +172,8 @@ export function getRequestStatusErrorMessage(
       };
     case "slot_conflict":
       return {
-        title: "Another request is already accepted for this slot.",
-        body: "No status change was saved. Decline this request or review the accepted request first.",
+        title: "Another accepted request overlaps this time.",
+        body: "No status change was saved. Decline this request or review the overlapping accepted request first.",
       };
     case "session_duration_required":
       return {

@@ -18,6 +18,7 @@ const acceptedRequest: ReservationRequestRecord = {
   paymentStatus: "unpaid",
   requestNotes: "private notes",
   requestedDates: "2026-11-19 16:45",
+  sessionDurationMinutes: 30,
   status: "accepted",
 };
 

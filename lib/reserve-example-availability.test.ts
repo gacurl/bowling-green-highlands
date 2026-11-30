@@ -15,6 +15,7 @@ import {
 } from "./operator-availability";
 import {
   createReservationRequestRecord,
+  readReservationRequests,
   updateReservationRequestStatus,
 } from "../app/lib/reservation-requests";
 
@@ -140,7 +141,7 @@ test("rejects unconfigured, blocked, and stale dates", async () => {
   });
 });
 
-test("accepted legacy and preferred starts conflict while pending and declined do not", async () => {
+test("accepted intervals reject overlaps while pending and declined starts remain available", async () => {
   await withAvailabilityStore(async (database) => {
     await setOperatorDateAvailabilityWindow(
       TEST_DATE,
@@ -158,7 +159,7 @@ test("accepted legacy and preferred starts conflict while pending and declined d
       },
       database,
     );
-    const preferredAccepted = await createReservationRequestRecord(
+    const overlappingRequest = await createReservationRequestRecord(
       {
         eventType: "retreat",
         guestEmail: "preferred@example.com",
@@ -199,20 +200,31 @@ test("accepted legacy and preferred starts conflict while pending and declined d
     );
     assert.equal(
       await updateReservationRequestStatus(
-        preferredAccepted.id,
+        overlappingRequest.id,
         "accepted",
         database,
         { sessionDurationMinutes: 30 },
       ),
-      "updated",
+      "slot_conflict",
     );
     assert.equal(
       await updateReservationRequestStatus(declined.id, "declined", database),
       "updated",
     );
 
+    const persistedOverlap = (await readReservationRequests(database)).find(
+      ({ id }) => id === overlappingRequest.id,
+    );
+
+    assert.ok(persistedOverlap);
+    assert.equal(persistedOverlap.status, "pending");
+    assert.equal(persistedOverlap.sessionDurationMinutes, undefined);
+
     assert.equal(await validatePreferredTimeRequest(TEST_DATE, "09:00"), null);
-    assert.equal(await validatePreferredTimeRequest(TEST_DATE, "09:15"), null);
+    assert.equal(
+      await validatePreferredTimeRequest(TEST_DATE, "09:15"),
+      `${TEST_DATE} 09:15`,
+    );
     assert.equal(
       await validatePreferredTimeRequest(TEST_DATE, "09:30"),
       `${TEST_DATE} 09:30`,
