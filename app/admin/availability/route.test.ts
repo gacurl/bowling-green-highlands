@@ -8,6 +8,7 @@ import {
 import {
   readOperatorAvailability,
   setOperatorDateAvailabilityWindow,
+  setOperatorDateOfferedArrivals,
 } from "../../../lib/operator-availability";
 import { POST } from "./route";
 
@@ -272,5 +273,60 @@ test("keeps existing public hours available until cutover", async (t) => {
   assert.match((await response.json()).error, /public hours/);
   assert.deepEqual((await readOperatorAvailability(database))[explicitSchedule.date], {
     mode: "available", startMinute: 540, durationMinutes: 120,
+  });
+});
+
+test("explicit mode rejects legacy writes and requires a confirmed single-date conversion", async (t) => {
+  const database = await createTestDatabase();
+  setDatabaseForTests(database);
+  const previous = process.env.BGH_TEST_PUBLIC_ARRIVALS;
+  process.env.BGH_TEST_PUBLIC_ARRIVALS = "1";
+  t.after(() => {
+    setDatabaseForTests(null);
+    if (previous === undefined) delete process.env.BGH_TEST_PUBLIC_ARRIVALS;
+    else process.env.BGH_TEST_PUBLIC_ARRIVALS = previous;
+  });
+  const { date } = explicitSchedule;
+  const neighboringDate = "2026-06-15";
+  await setOperatorDateAvailabilityWindow(date, 600, 120, database);
+  await setOperatorDateOfferedArrivals({ ...explicitSchedule, date: neighboringDate }, database);
+  const before = await readOperatorAvailability(database);
+
+  for (const attemptedDate of [date, neighboringDate, "2026-06-16"]) {
+    const legacy = await POST(createAvailabilityRequest({
+      date: attemptedDate, durationMinutes: 120, mode: "available", startMinute: 540,
+    }));
+    assert.equal(legacy.status, 409);
+    assert.match((await legacy.json()).error, /save an arrival schedule/);
+  }
+  for (const confirmLegacyConversion of [undefined, false, "true"]) {
+    const unconfirmed = await POST(createAvailabilityRequest({
+      ...explicitSchedule, confirmLegacyConversion,
+    }));
+    assert.equal(unconfirmed.status, 409);
+    assert.match((await unconfirmed.json()).error, /confirm/);
+  }
+  assert.deepEqual(await readOperatorAvailability(database), before);
+
+  const responses = await Promise.all([30, 21].map((sessionDurationMinutes) =>
+    POST(createAvailabilityRequest({
+      ...explicitSchedule, endMinute: 720, sessionDurationMinutes,
+      confirmLegacyConversion: true,
+    })),
+  ));
+  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 409]);
+  const saved = await readOperatorAvailability(database);
+  const winner = responses.findIndex(({ status }) => status === 200);
+  assert.deepEqual(saved[date], {
+    mode: "available", startMinute: 600, durationMinutes: 120,
+    arrivalMinutes: [600, 645, 690],
+    sessionDurationMinutes: [30, 21][winner],
+  });
+  assert.deepEqual(saved[neighboringDate], before[neighboringDate]);
+
+  const blocked = await POST(createAvailabilityRequest({ date, mode: "unavailable" }));
+  assert.equal(blocked.status, 200);
+  assert.deepEqual(await readOperatorAvailability(database), {
+    [date]: { mode: "unavailable" }, [neighboringDate]: before[neighboringDate],
   });
 });

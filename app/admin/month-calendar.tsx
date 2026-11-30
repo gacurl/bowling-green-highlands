@@ -14,6 +14,7 @@ import type {
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 type MonthCalendarProps = {
+  explicitMode?: boolean;
   initialAvailability: OperatorAvailability;
   todayIso: string;
 };
@@ -29,6 +30,7 @@ export type SelectedDatesAction =
   | { type: "toggle"; date: string };
 
 type OfferedArrivalUpdate = Omit<OfferedArrivalSchedule, "date"> & {
+  confirmLegacyConversion?: true;
   mode: "available";
 };
 
@@ -422,10 +424,12 @@ function ScheduleTimeSelect({
 export function ArrivalScheduleEditor({
   date,
   availability,
+  convertingLegacy = false,
   isSaving,
   onSave,
 }: {
   date: string;
+  convertingLegacy?: boolean;
   availability?: OperatorDayAvailability;
   isSaving: boolean;
   onSave: (update: OfferedArrivalUpdate) => void;
@@ -433,13 +437,13 @@ export function ArrivalScheduleEditor({
   const savedArrivals = availability?.arrivalMinutes;
   const savedStart = availability?.startMinute ?? 540;
   const savedEnd = savedStart + (availability?.durationMinutes ?? 120);
-  const savedDuration = availability?.sessionDurationMinutes ?? 30;
+  const savedDuration = availability?.sessionDurationMinutes ?? (convertingLegacy ? null : 30);
   const [startMinute, setStartMinute] = useState(savedStart);
   const [endMinute, setEndMinute] = useState(savedEnd);
   const [duration, setDuration] = useState(
-    savedDuration === 20 || savedDuration === 30 ? String(savedDuration) : "custom",
+    savedDuration === null ? "" : savedDuration === 20 || savedDuration === 30 ? String(savedDuration) : "custom",
   );
-  const [customDuration, setCustomDuration] = useState(String(savedDuration));
+  const [customDuration, setCustomDuration] = useState(savedDuration === null ? "" : String(savedDuration));
   const [interval, setInterval] = useState("");
   const [manual, setManual] = useState<string | null>(
     savedArrivals?.map(formatStartTimeValue).join(", ") ?? null,
@@ -448,6 +452,7 @@ export function ArrivalScheduleEditor({
   let schedule: OfferedArrivalSchedule | undefined;
   let error: string | undefined;
   try {
+    if (!duration) throw new Error("Choose a Session Duration to preview the arrivals.");
     const window = {
       date, startMinute, endMinute,
       sessionDurationMinutes: Number(duration === "custom" ? customDuration : duration),
@@ -473,7 +478,10 @@ export function ArrivalScheduleEditor({
         event.preventDefault();
         if (schedule && !isSaving) {
           const { arrivalMinutes, endMinute, sessionDurationMinutes, startMinute } = schedule;
-          onSave({ arrivalMinutes, endMinute, sessionDurationMinutes, startMinute, mode: "available" });
+          onSave({
+            arrivalMinutes, endMinute, sessionDurationMinutes, startMinute, mode: "available",
+            ...(convertingLegacy ? { confirmLegacyConversion: true } : {}),
+          });
         }
       }}
     >
@@ -495,6 +503,7 @@ export function ArrivalScheduleEditor({
             <span className="block">Session Duration</span>
             <select value={duration} onChange={(event) => setDuration(event.target.value)}
               className={scheduleInputClass} aria-describedby="arrival-preview">
+              {convertingLegacy ? <option value="" disabled>Choose a duration</option> : null}
               <option value="20">20 minutes</option>
               <option value="30">30 minutes</option>
               <option value="custom">Custom</option>
@@ -542,13 +551,14 @@ export function ArrivalScheduleEditor({
       </p>
       <button type="submit" disabled={isSaving || !schedule}
         className="min-h-11 rounded-full bg-[#2F4A35] px-4 py-2 text-sm font-medium text-[#FFF8EA] disabled:opacity-60">
-        Save arrival schedule
+        {convertingLegacy ? "Save arrivals and replace public hours" : "Save arrival schedule"}
       </button>
     </form>
   );
 }
 
 export function MonthCalendar({
+  explicitMode = false,
   initialAvailability,
   todayIso,
 }: MonthCalendarProps) {
@@ -594,10 +604,12 @@ export function MonthCalendar({
         selectedDates[0],
       )
     : null;
+  const convertingLegacy = explicitMode && selectedDayAvailability?.mode === "available" &&
+    selectedDayAvailability.arrivalMinutes === undefined;
   const canEditArrivalSchedule = selectedCount === 1 &&
-    (selectedDayAvailability?.mode !== "available" ||
+    (explicitMode || selectedDayAvailability?.mode !== "available" ||
       selectedDayAvailability.arrivalMinutes !== undefined);
-  const editArrivalSchedule = canEditArrivalSchedule && !editPublicHours;
+  const editArrivalSchedule = canEditArrivalSchedule && (explicitMode || !editPublicHours);
   const hasExplicitSelection = selectedDates.some(
     (date) => dayAvailability[date]?.arrivalMinutes !== undefined,
   );
@@ -605,6 +617,8 @@ export function MonthCalendar({
     selectedDayAvailability?.mode === "available"
       ? selectedDayAvailability.arrivalMinutes
         ? "Arrival schedule saved"
+        : convertingLegacy
+        ? "Needs an arrival schedule"
         : selectedDayWindow
         ? `Available, ${formatClockTime(selectedDayWindow.startMinute)}–${formatClockTime(selectedDayWindow.endMinute)}`
         : "Available"
@@ -638,6 +652,7 @@ export function MonthCalendar({
     if (offeredUpdate) {
       update = offeredUpdate;
     } else if (mode === "available") {
+      if (explicitMode) return;
       if (
         selectedStartMinute === null ||
         selectedDurationMinutes === null ||
@@ -680,7 +695,7 @@ export function MonthCalendar({
           });
 
           if (!response.ok) {
-            if (offeredUpdate && (response.status === 400 || response.status === 409)) {
+            if (response.status === 409 || (offeredUpdate && response.status === 400)) {
               const body = await response.json() as { error: string };
               setScheduleError(body.error);
             }
@@ -737,7 +752,9 @@ export function MonthCalendar({
       return;
     }
 
-    const nextSelectedDates = updateSelectedDates(selectedDates, action);
+    const nextSelectedDates = explicitMode && action.type === "toggle"
+      ? selectedDates.includes(action.date) ? [] : [action.date]
+      : updateSelectedDates(selectedDates, action);
 
     setSaveError(null);
     setScheduleError(null);
@@ -815,17 +832,19 @@ export function MonthCalendar({
         </li>
       </ul>
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D8CDBA] bg-white px-3 py-3 sm:px-4">
-        <button
-          type="button"
-          onClick={() =>
-            changeSelectedDates({ type: "add", dates: monthDates })
-          }
-          disabled={isSaving}
-          className="min-h-11 rounded-full border border-[#CFC3AE] bg-white px-4 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60"
-          aria-label={`Select all dates in ${formatMonthLabel(displayMonth)}`}
-        >
-          Select month
-        </button>
+        {!explicitMode ? (
+          <button
+            type="button"
+            onClick={() =>
+              changeSelectedDates({ type: "add", dates: monthDates })
+            }
+            disabled={isSaving}
+            className="min-h-11 rounded-full border border-[#CFC3AE] bg-white px-4 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60"
+            aria-label={`Select all dates in ${formatMonthLabel(displayMonth)}`}
+          >
+            Select month
+          </button>
+        ) : null}
         <p
           aria-live="polite"
           aria-atomic="true"
@@ -849,7 +868,7 @@ export function MonthCalendar({
               </div>
             ))}
           </div>
-          <div aria-hidden="true" className="hidden w-24 shrink-0 sm:block" />
+          {!explicitMode ? <div aria-hidden="true" className="hidden w-24 shrink-0 sm:block" /> : null}
         </div>
         <div className="space-y-3">
           {calendarWeeks.map((week, weekIndex) => {
@@ -877,7 +896,8 @@ export function MonthCalendar({
                       selectedDates.includes(cell.isoDate);
                     const stateLabel = isBlocked
                       ? "Blocked"
-                      : dayState?.arrivalMinutes ? "Schedule saved" : "Available";
+                      : dayState?.arrivalMinutes ? "Schedule saved"
+                        : explicitMode ? "Needs arrival schedule" : "Available";
 
                     if (cell.dayNumber === null) {
                       return (
@@ -944,17 +964,19 @@ export function MonthCalendar({
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    changeSelectedDates({ type: "add", dates: weekDates })
-                  }
-                  disabled={isSaving}
-                  className="min-h-11 shrink-0 rounded-full border border-[#CFC3AE] bg-white px-3 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60 sm:w-24"
-                  aria-label={`Select week ${firstWeekDate} through ${lastWeekDate}`}
-                >
-                  Select week
-                </button>
+                {!explicitMode ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      changeSelectedDates({ type: "add", dates: weekDates })
+                    }
+                    disabled={isSaving}
+                    className="min-h-11 shrink-0 rounded-full border border-[#CFC3AE] bg-white px-3 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60 sm:w-24"
+                    aria-label={`Select week ${firstWeekDate} through ${lastWeekDate}`}
+                  >
+                    Select week
+                  </button>
+                ) : null}
               </div>
             );
           })}
@@ -992,16 +1014,21 @@ export function MonthCalendar({
           </div>
           {editArrivalSchedule ? (
             <>
-              <p className="mt-3 text-sm">Saved arrivals become available to guests after arrival scheduling is enabled.</p>
+              {convertingLegacy ? (
+                <p className="mt-3 text-sm">Choose a session duration and review the arrivals before replacing these public hours.</p>
+              ) : !explicitMode ? (
+                <p className="mt-3 text-sm">Saved arrivals become available to guests after arrival scheduling is enabled.</p>
+              ) : null}
               <ArrivalScheduleEditor
                 key={`${selectedDates[0]}-${selectedDayAvailability?.mode}`}
+                convertingLegacy={convertingLegacy}
                 date={selectedDates[0]}
                 availability={selectedDayAvailability ?? undefined}
                 isSaving={isSaving}
                 onSave={(update) => updateSelectedDayAvailability("available", update)}
               />
             </>
-          ) : hasExplicitSelection ? (
+          ) : explicitMode || hasExplicitSelection ? (
             <p className="mt-4 text-sm">Select one date to edit its arrival schedule.</p>
           ) : (
             <>
@@ -1093,7 +1120,7 @@ export function MonthCalendar({
             >
               Mark selected blocked
             </button>
-            {!editArrivalSchedule && !hasExplicitSelection ? (
+            {!explicitMode && !editArrivalSchedule && !hasExplicitSelection ? (
               <button
                 type="button"
                 onClick={() => updateSelectedDayAvailability("available")}
@@ -1103,7 +1130,7 @@ export function MonthCalendar({
                 Mark selected available
               </button>
             ) : null}
-            {canEditArrivalSchedule && !hasExplicitSelection ? (
+            {!explicitMode && canEditArrivalSchedule && !hasExplicitSelection ? (
               <button
                 type="button"
                 disabled={isSaving}

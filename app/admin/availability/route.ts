@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isPublicArrivalSelectionEnabled } from "../../../lib/arrival-cutover";
 import { normalizeOfferedArrivalSchedule } from "../../../lib/offered-arrivals";
 import { getDatabase } from "../../../lib/server/database";
 import {
@@ -11,6 +12,7 @@ import {
 
 type AvailabilityUpdateRequest = {
   arrivalMinutes?: unknown;
+  confirmLegacyConversion?: unknown;
   date?: unknown;
   endMinute?: unknown;
   durationMinutes?: unknown;
@@ -26,7 +28,15 @@ function invalidAvailabilityResponse(error = SAVE_ERROR) {
   return NextResponse.json({ error }, { status: 400 });
 }
 
-async function saveOfferedArrivals(date: string, body: AvailabilityUpdateRequest) {
+function availabilityConflict(error: string) {
+  return NextResponse.json({ error }, { status: 409 });
+}
+
+async function saveOfferedArrivals(
+  date: string,
+  body: AvailabilityUpdateRequest,
+  explicitMode: boolean,
+) {
   const { arrivalMinutes, endMinute, sessionDurationMinutes, startMinute } = body;
   if (typeof startMinute !== "number") {
     return invalidAvailabilityResponse("Choose a Start Time.");
@@ -58,11 +68,16 @@ async function saveOfferedArrivals(date: string, body: AvailabilityUpdateRequest
        WHERE availability_date = $1 AND mode = 'available' AND arrival_minutes IS NULL`,
       [date],
     );
-    if (legacy.rows.length > 0) {
-      return NextResponse.json(
-        { error: "This date has public hours. Edit those hours until arrival scheduling is enabled for guests." },
-        { status: 409 },
-      );
+    const isLegacy = legacy.rows.length > 0;
+    const confirmed = body.confirmLegacyConversion === true;
+    if (isLegacy && !explicitMode) {
+      return availabilityConflict("This date has public hours. Edit those hours until arrival scheduling is enabled for guests.");
+    }
+    if (isLegacy && !confirmed) {
+      return availabilityConflict("Reopen this date and confirm that the arrival schedule replaces its public hours.");
+    }
+    if (confirmed && !isLegacy) {
+      return availabilityConflict("This date no longer has legacy public hours. Refresh before editing it.");
     }
 
     const availability = await setOperatorDateOfferedArrivals(schedule, {
@@ -93,8 +108,12 @@ export async function POST(request: Request) {
     }
 
     if (body.mode === "available") {
+      const explicitMode = isPublicArrivalSelectionEnabled();
       if ("arrivalMinutes" in body || "sessionDurationMinutes" in body || "endMinute" in body) {
-        return await saveOfferedArrivals(body.date, body);
+        return await saveOfferedArrivals(body.date, body, explicitMode);
+      }
+      if (explicitMode) {
+        return availabilityConflict("Refresh the calendar and save an arrival schedule with a session duration and offered times.");
       }
       if (
         typeof body.startMinute !== "number" ||

@@ -3,9 +3,9 @@ import "server-only";
 export function isPublicArrivalSelectionEnabled(
   environment: NodeJS.ProcessEnv = process.env,
 ) {
-  // Production requires a separate cutover after owners reconcile future windows.
+  // Set this flag only after owner reconciliation and a verified write pause.
   if (environment.VERCEL_ENV === "production") {
-    return false;
+    return environment.BGH_PRODUCTION_PUBLIC_ARRIVALS === "1";
   }
 
   if (environment.NODE_ENV === "test") {

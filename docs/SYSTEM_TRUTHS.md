@@ -88,18 +88,39 @@ without configured offers will be unavailable in that flow. Offered arrivals
 allow guests to submit requests. A request does not reserve capacity or confirm
 a reservation. Accepted session intervals determine which offers conflict.
 
-During isolated integration tests, one test-only switch enables offered-arrival
-submission and offer checks at acceptance together. Hosted operation retains
-the legacy path until a separately approved cutover.
+### Production cutover
 
-Before cutover, inventory future legacy windows in farm-local dates and have
-the owner choose the arrivals and session duration for each date, or explicitly
-block it. Apply those reviewed choices during a coordinated cutover while
-legacy writes and submissions are paused. Verify that every future legacy date
-has been reconciled before opening the new flow. Acceptance of a changed offer
-requires restoring the requested arrival and duration, or declining and asking
-the guest to submit a new request. Existing accepted sessions retain their
-saved intervals and payment state.
+The server enables explicit scheduling in Vercel Production only when
+`VERCEL_ENV=production` and `BGH_PRODUCTION_PUBLIC_ARRIVALS=1`. A missing or
+invalid flag leaves Production on the legacy path. Preview and isolated tests
+use their own flags. The public form, submission, Admin availability writes,
+and Admin acceptance share the same gate.
+
+1. **Reconcile future availability.** Verify migration `0007` on the intended
+   Production database and inventory available legacy windows from the current
+   farm-local date onward. Record the original availability rows. For each
+   legacy date, have the owner approve exact arrivals and a session duration
+   or explicitly block the date. Preserve existing explicit schedules and
+   reservation records. Operating-window length supplies no visit duration.
+2. **Pause writes before conversion.** Pause public submissions, Admin
+   availability writes, and Admin acceptance, including writes from older
+   deployments that can reach the same database. If that pause cannot be
+   verified, stop the cutover. Apply only the approved choices using shared
+   schedule validation and date-scoped persistence. Verify zero unresolved
+   future legacy windows and review dates with no arrival left after accepted
+   overlaps are removed.
+3. **Activate and verify.** With separate authorization, set the exact flag
+   on the intended Production deployment while writes remain paused.
+   Verify guest arrival choices, the rejection of legacy Admin publish
+   payloads, and the treatment of changed pending requests before reopening
+   writes. To accept a changed offer, restore the requested arrival and
+   duration or decline and ask the guest to submit a new request.
+4. **Roll back with writes paused.** Before the activated flow admits writes,
+   reverse only the reconciliation changes using the recorded availability
+   rows if returning to legacy mode. After the flow admits writes, preserve
+   explicit schedules, reservation snapshots, and payment state. Prefer a
+   verified build that supports explicit mode. Disabling the flag alone
+   would hide converted schedules and restore legacy acceptance rules.
 
 The system intentionally avoids:
 

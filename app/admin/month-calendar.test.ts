@@ -432,3 +432,32 @@ test("generates a session ending at midnight and rejects a window too short for 
   assert.match(invalid, /The operating window must fit at least one session/);
   assert.match(invalid, /<button type="submit" disabled/);
 });
+
+test("explicit mode flags legacy rows and hides bulk selection controls", () => {
+  const markup = renderToStaticMarkup(createElement(MonthCalendar, {
+    explicitMode: true,
+    initialAvailability: {
+      "2026-11-03": { mode: "available", startMinute: 547, durationMinutes: 120 },
+      "2026-11-04": { mode: "available", startMinute: 540, durationMinutes: 120,
+        sessionDurationMinutes: 30, arrivalMinutes: [540] },
+    },
+    todayIso: "2026-11-03",
+  }));
+  assert.match(markup, /aria-label="2026-11-03, Needs arrival schedule, today"/);
+  assert.match(markup, /aria-label="2026-11-04, Schedule saved"/);
+  assert.doesNotMatch(markup, /Select month|Select week/);
+});
+
+test("legacy conversion prefills exact bounds and requires an owner-selected duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", convertingLegacy: true, isSaving: false, onSave() {},
+    availability: { mode: "available", startMinute: 547, durationMinutes: 120 },
+  }));
+  assert.equal(selectedScheduleValue(markup, "Start Time hour"), "9");
+  assert.equal(selectedScheduleValue(markup, "Start Time minute"), "7");
+  assert.equal(selectedScheduleValue(markup, "End Time hour"), "11");
+  assert.equal(selectedScheduleValue(markup, "End Time minute"), "7");
+  assert.match(markup, /<option value="" disabled="" selected="">Choose a duration/);
+  assert.match(markup, /Choose a Session Duration to preview the arrivals/);
+  assert.match(markup, /<button type="submit" disabled[^>]*>Save arrivals and replace public hours/);
+});
