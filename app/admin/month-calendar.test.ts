@@ -342,8 +342,70 @@ test("reopens exact saved arrival times and handles midnight and custom duration
       sessionDurationMinutes: 21, arrivalMinutes: [1327, 1419],
     },
   }));
-  assert.match(markup, /value="00:00"/);
+  assert.match(markup, /<option value="1440" selected="">12:00 AM \(end of day\)<\/option>/);
   assert.match(markup, /value="21"/);
   assert.match(markup, /22:07, 23:39/);
   assert.match(markup, /10:07 PM, 11:39 PM/);
+});
+
+function getScheduleTimeChoices(markup: string, field: "Start Time" | "End Time") {
+  const select = markup.match(new RegExp(`${field}</span><select[^>]*>([\\s\\S]*?)</select>`));
+  assert.ok(select, `Expected a dropdown for ${field}`);
+  return Array.from(
+    select[1].matchAll(/<option value="(\d+)"( selected="")?>([^<]+)<\/option>/g),
+    ([, minute, selected, label]) => ({ minute: Number(minute), selected: Boolean(selected), label }),
+  );
+}
+
+test("offers every quarter hour in AM/PM with distinct start and end midnight boundaries", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+  }));
+  assert.doesNotMatch(markup, /type="time"/);
+  const start = getScheduleTimeChoices(markup, "Start Time");
+  const end = getScheduleTimeChoices(markup, "End Time");
+  assert.deepEqual(start.map(({ minute }) => minute), Array.from({ length: 96 }, (_, i) => i * 15));
+  assert.deepEqual(end.map(({ minute }) => minute), Array.from({ length: 96 }, (_, i) => (i + 1) * 15));
+  assert.equal(start[0].label, "12:00 AM");
+  assert.equal(start[48].label, "12:00 PM");
+  assert.equal(end.at(-1)?.label, "12:00 AM (end of day)");
+  assert.deepEqual(start.filter(({ selected }) => selected).map(({ minute }) => minute), [540]);
+  assert.deepEqual(end.filter(({ selected }) => selected).map(({ minute }) => minute), [660]);
+});
+
+test("reopening preserves off-grid boundaries, manual arrivals, and custom duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute: 547, durationMinutes: 101,
+      sessionDurationMinutes: 21, arrivalMinutes: [547, 627],
+    },
+  }));
+  for (const [field, minute, label] of [
+    ["Start Time", 547, "9:07 AM"], ["End Time", 648, "10:48 AM"],
+  ] as const) {
+    const offGrid = getScheduleTimeChoices(markup, field).filter((option) => option.minute % 15 !== 0);
+    assert.deepEqual(offGrid, [{ minute, label, selected: true }]);
+  }
+  assert.match(markup, /value="21"/);
+  assert.match(markup, /09:07, 10:27/);
+  assert.match(markup, /9:07 AM, 10:27 AM/);
+  assert.doesNotMatch(markup, /<button type="submit" disabled/);
+});
+
+test("generates a session ending at midnight and rejects a window too short for a session", () => {
+  const render = (startMinute: number) => renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute, durationMinutes: 1440 - startMinute,
+      sessionDurationMinutes: 30,
+    },
+  }));
+  const valid = render(1410);
+  assert.match(valid, /Offered arrivals \(Eastern Time\) 11:30 PM/);
+  assert.doesNotMatch(valid, /<button type="submit" disabled/);
+
+  const invalid = render(1425);
+  assert.match(invalid, /The operating window must fit at least one session/);
+  assert.match(invalid, /<button type="submit" disabled/);
 });

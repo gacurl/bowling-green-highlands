@@ -344,6 +344,44 @@ export async function saveSelectedDateAvailability(
 const scheduleInputClass =
   "min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-2 text-[#2B2922]";
 
+const quarterHourStarts = Array.from({ length: 96 }, (_, index) => index * 15);
+const quarterHourEnds = quarterHourStarts.map((minute) => minute + 15);
+
+function ScheduleTimeSelect({
+  boundary,
+  savedMinute,
+  value,
+  onChange,
+}: {
+  boundary: "Start Time" | "End Time";
+  savedMinute: number;
+  value: number;
+  onChange: (minute: number) => void;
+}) {
+  const choices = boundary === "Start Time" ? quarterHourStarts : quarterHourEnds;
+  const minutes = choices.includes(savedMinute)
+    ? choices
+    : [...choices, savedMinute].sort((first, second) => first - second);
+
+  return (
+    <label className="space-y-1 text-sm font-medium">
+      <span className="block">{boundary}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+        className={scheduleInputClass}
+        aria-describedby="arrival-preview"
+      >
+        {minutes.map((minute) => (
+          <option key={minute} value={minute}>
+            {formatClockTime(minute)}{minute === 1440 ? " (end of day)" : ""}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export function ArrivalScheduleEditor({
   date,
   availability,
@@ -359,8 +397,8 @@ export function ArrivalScheduleEditor({
   const savedStart = availability?.startMinute ?? 540;
   const savedEnd = savedStart + (availability?.durationMinutes ?? 120);
   const savedDuration = availability?.sessionDurationMinutes ?? 30;
-  const [start, setStart] = useState(formatStartTimeValue(savedStart));
-  const [end, setEnd] = useState(formatStartTimeValue(savedEnd % 1440));
+  const [startMinute, setStartMinute] = useState(savedStart);
+  const [endMinute, setEndMinute] = useState(savedEnd);
   const [duration, setDuration] = useState(
     savedDuration === 20 || savedDuration === 30 ? String(savedDuration) : "custom",
   );
@@ -373,12 +411,8 @@ export function ArrivalScheduleEditor({
   let schedule: OfferedArrivalSchedule | undefined;
   let error: string | undefined;
   try {
-    const startMinute = parseStartTimeValue(start);
-    const endMinute = parseStartTimeValue(end);
-    if (startMinute === null) throw new Error("Choose a Start Time.");
-    if (endMinute === null) throw new Error("Choose an End Time.");
     const window = {
-      date, startMinute, endMinute: endMinute === 0 ? 1440 : endMinute,
+      date, startMinute, endMinute,
       sessionDurationMinutes: Number(duration === "custom" ? customDuration : duration),
     };
     const arrivalMinutes = manual === null
@@ -408,16 +442,18 @@ export function ArrivalScheduleEditor({
     >
       <fieldset disabled={isSaving} className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-3">
-          <label className="space-y-1 text-sm font-medium">
-            <span className="block">Start Time</span>
-            <input type="time" value={start} onChange={(event) => setStart(event.target.value)}
-              className={scheduleInputClass} aria-describedby="arrival-preview" />
-          </label>
-          <label className="space-y-1 text-sm font-medium">
-            <span className="block">End Time</span>
-            <input type="time" value={end} onChange={(event) => setEnd(event.target.value)}
-              className={scheduleInputClass} aria-describedby="arrival-preview" />
-          </label>
+          <ScheduleTimeSelect
+            boundary="Start Time"
+            savedMinute={savedStart}
+            value={startMinute}
+            onChange={setStartMinute}
+          />
+          <ScheduleTimeSelect
+            boundary="End Time"
+            savedMinute={savedEnd}
+            value={endMinute}
+            onChange={setEndMinute}
+          />
           <label className="space-y-1 text-sm font-medium">
             <span className="block">Session Duration</span>
             <select value={duration} onChange={(event) => setDuration(event.target.value)}
