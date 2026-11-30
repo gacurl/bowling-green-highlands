@@ -361,11 +361,16 @@ test("invalid transition redirects with 303 to the request error", async () => {
   });
 });
 
-test("slot conflict redirects with 303 and leaves the request pending", async () => {
+test("overlap conflict redirects with 303 and leaves the request pending", async () => {
   const database = await createTestDatabase();
-  const requestedDates = "2026-12-01 12:00 to 12:30";
-  const acceptedRequest = await createPendingRequest(database, requestedDates);
-  const conflictingRequest = await createPendingRequest(database, requestedDates);
+  const acceptedRequest = await createPendingRequest(
+    database,
+    "2026-12-01 12:00 to 13:00",
+  );
+  const conflictingRequest = await createPendingRequest(
+    database,
+    "2026-12-01 12:30",
+  );
   assert.equal(
     await updateReservationRequestStatus(
       acceptedRequest.id,
@@ -377,7 +382,7 @@ test("slot conflict redirects with 303 and leaves the request pending", async ()
 
   await withTestDatabase(database, async () => {
     const response = await POST(
-      createStatusRequest(conflictingRequest.id, "accepted"),
+      createStatusRequest(conflictingRequest.id, "accepted", "60"),
       createRouteProps(conflictingRequest.id),
     );
 
@@ -389,6 +394,7 @@ test("slot conflict redirects with 303 and leaves the request pending", async ()
       ({ id }) => id === conflictingRequest.id,
     );
     assert.equal(persistedRequest?.status, "pending");
+    assert.equal(persistedRequest?.sessionDurationMinutes, undefined);
   });
 });
 

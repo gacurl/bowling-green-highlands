@@ -553,7 +553,7 @@ test("database-scoped target ignores session and role spoofing", async (t) => {
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    5,
+    6,
   );
 });
 
@@ -576,6 +576,7 @@ test("confirmed Production target applies migrations", async (t) => {
     "0003_reservation_start_conflict_key.sql",
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
+    "0006_reservation_duration_conflicts.sql",
   ]);
   await assertEffectiveRuntimePrivileges(
     environment.pool,
@@ -596,6 +597,7 @@ test("availability windows migration backfills and constrains legacy rows", asyn
       "0003_reservation_start_conflict_key.sql",
       "0004_stripe_checkout_session_guard.sql",
       "0005_reservation_session_intervals.sql",
+      "0006_reservation_duration_conflicts.sql",
     ],
   );
 
@@ -1238,6 +1240,506 @@ test("reservation session migration backfills only reliable intervals", async (t
   assert.match(index.rows[0].definition, /status = 'accepted'/);
 });
 
+test("reservation duration conflict migration enforces accepted intervals and preserves payment transitions", async (t) => {
+  const environment = await createMigrationEnvironment();
+  t.after(environment.cleanup);
+  const migrations = await loadMigrations();
+
+  for (const migration of migrations.slice(0, 5)) {
+    await environment.pool.query(migration.sql);
+  }
+  await environment.pool.query(`
+    INSERT INTO reservation_requests (
+      id,
+      created_at,
+      event_type,
+      guest_email,
+      guest_name,
+      payment_status,
+      request_notes,
+      requested_dates,
+      session_date,
+      session_duration_minutes,
+      session_start_minute,
+      status
+    )
+    VALUES
+      (
+        'accepted-base',
+        '2026-06-14T08:00:00.000Z',
+        'farm_stay',
+        'accepted-base@example.com',
+        'Accepted Base',
+        'unpaid',
+        '',
+        '2026-07-01 09:00 to 10:00',
+        '2026-07-01',
+        60,
+        540,
+        'accepted'
+      ),
+      (
+        'accepted-adjacent',
+        '2026-06-14T08:05:00.000Z',
+        'retreat',
+        'accepted-adjacent@example.com',
+        'Accepted Adjacent',
+        'unpaid',
+        '',
+        '2026-07-01 10:00 to 11:00',
+        '2026-07-01',
+        60,
+        600,
+        'accepted'
+      ),
+      (
+        'pending-overlap',
+        '2026-06-14T08:10:00.000Z',
+        'wedding',
+        'pending-overlap@example.com',
+        'Pending Overlap',
+        'unpaid',
+        '',
+        '2026-07-01 09:30 to 10:30',
+        '2026-07-01',
+        60,
+        570,
+        'pending'
+      ),
+      (
+        'declined-overlap',
+        '2026-06-14T08:15:00.000Z',
+        'other',
+        'declined-overlap@example.com',
+        'Declined Overlap',
+        'unpaid',
+        '',
+        '2026-07-01 09:15 to 09:45',
+        '2026-07-01',
+        30,
+        555,
+        'declined'
+      ),
+      (
+        'capture-duration',
+        '2026-06-14T08:20:00.000Z',
+        'farm_stay',
+        'capture-duration@example.com',
+        'Capture Duration',
+        'unpaid',
+        '',
+        '2026-07-02 09:00',
+        '2026-07-02',
+        NULL,
+        540,
+        'pending'
+      ),
+      (
+        'known-duration',
+        '2026-06-14T08:25:00.000Z',
+        'retreat',
+        'known-duration@example.com',
+        'Known Duration',
+        'unpaid',
+        '',
+        '2026-07-03 13:00 to 14:00',
+        '2026-07-03',
+        60,
+        780,
+        'pending'
+      ),
+      (
+        'independent-decline',
+        '2026-06-14T08:30:00.000Z',
+        'wedding',
+        'independent-decline@example.com',
+        'Independent Decline',
+        'unpaid',
+        '',
+        '2026-07-04 11:00',
+        '2026-07-04',
+        NULL,
+        660,
+        'pending'
+      )
+  `);
+
+  await environment.pool.query(migrations[5].sql);
+
+  const overlapConstraint = await environment.pool.query(`
+    SELECT pg_get_constraintdef(oid) AS definition
+    FROM pg_constraint
+    WHERE conname = 'reservation_requests_no_accepted_session_overlap'
+  `);
+
+  assert.equal(overlapConstraint.rows.length, 1);
+  assert.match(overlapConstraint.rows[0].definition, /EXCLUDE USING gist/);
+  assert.match(overlapConstraint.rows[0].definition, /int8range/);
+  assert.match(overlapConstraint.rows[0].definition, /WITH &&/);
+  assert.match(overlapConstraint.rows[0].definition, /status = 'accepted'/);
+
+  await assert.rejects(
+    environment.pool.query(`
+      UPDATE reservation_requests
+      SET status = 'accepted'
+      WHERE id = 'pending-overlap'
+    `),
+    /reservation_requests_no_accepted_session_overlap/,
+  );
+  assert.equal(
+    (
+      await environment.pool.query(`
+        SELECT status
+        FROM reservation_requests
+        WHERE id = 'pending-overlap'
+      `)
+    ).rows[0].status,
+    "pending",
+  );
+
+  for (const mutation of [
+    "SET status = 'declined'",
+    "SET requested_dates = '2026-07-01 09:00'",
+    "SET session_date = '2026-07-02'",
+    "SET session_start_minute = 541",
+    "SET session_duration_minutes = 61",
+  ]) {
+    await assert.rejects(
+      environment.pool.query(`
+        UPDATE reservation_requests
+        ${mutation}
+        WHERE id = 'accepted-base'
+      `),
+      /Accepted reservation session snapshot is immutable/,
+    );
+  }
+
+  await assert.rejects(
+    environment.pool.query(`
+      INSERT INTO reservation_requests (
+        id,
+        created_at,
+        event_type,
+        guest_email,
+        guest_name,
+        request_notes,
+        requested_dates,
+        session_date,
+        session_start_minute,
+        status
+      )
+      VALUES (
+        'incomplete-accepted',
+        '2026-06-14T08:35:00.000Z',
+        'other',
+        'incomplete-accepted@example.com',
+        'Incomplete Accepted',
+        '',
+        '2026-07-05 09:00',
+        '2026-07-05',
+        540,
+        'accepted'
+      )
+    `),
+    /Accepted reservations require a complete session interval/,
+  );
+  await assert.rejects(
+    environment.pool.query(`
+      UPDATE reservation_requests
+      SET status = 'accepted'
+      WHERE id = 'independent-decline'
+    `),
+    /Accepted reservations require a complete session interval/,
+  );
+
+  await environment.pool.query(`
+    UPDATE reservation_requests
+    SET session_duration_minutes = 90,
+        status = 'accepted'
+    WHERE id = 'capture-duration'
+  `);
+  await environment.pool.query(`
+    UPDATE reservation_requests
+    SET status = 'accepted'
+    WHERE id = 'known-duration'
+  `);
+  await environment.pool.query(`
+    UPDATE reservation_requests
+    SET status = 'declined'
+    WHERE id = 'independent-decline'
+  `);
+  await environment.pool.query(`
+    UPDATE reservation_requests
+    SET stripe_checkout_session_id = 'cs_test_b1',
+        stripe_checkout_session_retryable = TRUE
+    WHERE id = 'accepted-base'
+  `);
+  await environment.pool.query(`
+    UPDATE reservation_requests
+    SET payment_status = 'paid'
+    WHERE id = 'accepted-base'
+  `);
+
+  const legitimateUpdates = await environment.pool.query(`
+    SELECT
+      id,
+      payment_status,
+      session_duration_minutes,
+      status,
+      stripe_checkout_session_id,
+      stripe_checkout_session_retryable
+    FROM reservation_requests
+    WHERE id IN (
+      'accepted-base',
+      'capture-duration',
+      'known-duration',
+      'independent-decline'
+    )
+    ORDER BY id ASC
+  `);
+
+  assert.deepEqual(legitimateUpdates.rows, [
+    {
+      id: "accepted-base",
+      payment_status: "paid",
+      session_duration_minutes: 60,
+      status: "accepted",
+      stripe_checkout_session_id: "cs_test_b1",
+      stripe_checkout_session_retryable: true,
+    },
+    {
+      id: "capture-duration",
+      payment_status: "unpaid",
+      session_duration_minutes: 90,
+      status: "accepted",
+      stripe_checkout_session_id: null,
+      stripe_checkout_session_retryable: false,
+    },
+    {
+      id: "independent-decline",
+      payment_status: "unpaid",
+      session_duration_minutes: null,
+      status: "declined",
+      stripe_checkout_session_id: null,
+      stripe_checkout_session_retryable: false,
+    },
+    {
+      id: "known-duration",
+      payment_status: "unpaid",
+      session_duration_minutes: 60,
+      status: "accepted",
+      stripe_checkout_session_id: null,
+      stripe_checkout_session_retryable: false,
+    },
+  ]);
+
+  const exactStartIndex = await environment.pool.query(`
+    SELECT pg_get_indexdef(
+      'reservation_requests_one_accepted_exact_slot'::regclass
+    ) AS definition
+  `);
+
+  assert.match(exactStartIndex.rows[0].definition, /UNIQUE INDEX/);
+  assert.match(exactStartIndex.rows[0].definition, /requested_start_key/);
+});
+
+test("reservation duration conflict migration rejects incomplete accepted intervals atomically", async (t) => {
+  const environment = await createMigrationEnvironment();
+  t.after(environment.cleanup);
+  const migrations = await loadMigrations();
+
+  for (const migration of migrations.slice(0, 5)) {
+    await environment.pool.query(migration.sql);
+  }
+  await environment.pool.query(`
+    INSERT INTO reservation_requests (
+      id,
+      created_at,
+      event_type,
+      guest_email,
+      guest_name,
+      request_notes,
+      requested_dates,
+      session_date,
+      session_start_minute,
+      status
+    )
+    VALUES
+      (
+        'accepted-missing-duration',
+        '2026-06-14T08:00:00.000Z',
+        'farm_stay',
+        'accepted-missing-duration@example.com',
+        'Accepted Missing Duration',
+        '',
+        '2026-07-01 09:00',
+        '2026-07-01',
+        540,
+        'accepted'
+      ),
+      (
+        'accepted-missing-session',
+        '2026-06-14T08:05:00.000Z',
+        'other',
+        'accepted-missing-session@example.com',
+        'Accepted Missing Session',
+        '',
+        'legacy free-form value',
+        NULL,
+        NULL,
+        'accepted'
+      )
+  `);
+  const client = await environment.pool.connect();
+
+  try {
+    await client.query("BEGIN");
+    await assert.rejects(
+      client.query(migrations[5].sql),
+      /accepted reservations have incomplete session intervals/,
+    );
+    await client.query("ROLLBACK");
+  } finally {
+    client.release();
+  }
+
+  const migrationObjects = await environment.pool.query(`
+    SELECT
+      to_regprocedure(
+        'public.enforce_reservation_accepted_session_integrity()'
+      ) AS integrity_function,
+      EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'reservation_requests_no_accepted_session_overlap'
+      ) AS overlap_constraint,
+      EXISTS (
+        SELECT 1
+        FROM pg_trigger
+        WHERE tgname IN (
+          'reservation_requests_require_complete_accepted_interval',
+          'reservation_requests_protect_accepted_session'
+        )
+      ) AS integrity_triggers
+  `);
+
+  assert.deepEqual(migrationObjects.rows[0], {
+    integrity_function: null,
+    integrity_triggers: false,
+    overlap_constraint: false,
+  });
+  assert.equal(
+    (
+      await environment.pool.query(`
+        SELECT count(*)::int AS count
+        FROM reservation_requests
+        WHERE status = 'accepted'
+      `)
+    ).rows[0].count,
+    2,
+  );
+});
+
+test("reservation duration conflict migration rejects existing accepted overlaps atomically", async (t) => {
+  const environment = await createMigrationEnvironment();
+  t.after(environment.cleanup);
+  const migrations = await loadMigrations();
+
+  for (const migration of migrations.slice(0, 5)) {
+    await environment.pool.query(migration.sql);
+  }
+  await environment.pool.query(`
+    INSERT INTO reservation_requests (
+      id,
+      created_at,
+      event_type,
+      guest_email,
+      guest_name,
+      request_notes,
+      requested_dates,
+      session_date,
+      session_duration_minutes,
+      session_start_minute,
+      status
+    )
+    VALUES
+      (
+        'accepted-first-overlap',
+        '2026-06-14T08:00:00.000Z',
+        'farm_stay',
+        'accepted-first-overlap@example.com',
+        'Accepted First Overlap',
+        '',
+        '2026-07-01 09:00 to 10:00',
+        '2026-07-01',
+        60,
+        540,
+        'accepted'
+      ),
+      (
+        'accepted-second-overlap',
+        '2026-06-14T08:05:00.000Z',
+        'retreat',
+        'accepted-second-overlap@example.com',
+        'Accepted Second Overlap',
+        '',
+        '2026-07-01 09:30 to 10:30',
+        '2026-07-01',
+        60,
+        570,
+        'accepted'
+      )
+  `);
+  const client = await environment.pool.connect();
+
+  try {
+    await client.query("BEGIN");
+    await assert.rejects(
+      client.query(migrations[5].sql),
+      /accepted reservation intervals overlap/,
+    );
+    await client.query("ROLLBACK");
+  } finally {
+    client.release();
+  }
+
+  const migrationObjects = await environment.pool.query(`
+    SELECT
+      to_regprocedure(
+        'public.enforce_reservation_accepted_session_integrity()'
+      ) AS integrity_function,
+      EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'reservation_requests_no_accepted_session_overlap'
+      ) AS overlap_constraint,
+      EXISTS (
+        SELECT 1
+        FROM pg_trigger
+        WHERE tgname IN (
+          'reservation_requests_require_complete_accepted_interval',
+          'reservation_requests_protect_accepted_session'
+        )
+      ) AS integrity_triggers
+  `);
+
+  assert.deepEqual(migrationObjects.rows[0], {
+    integrity_function: null,
+    integrity_triggers: false,
+    overlap_constraint: false,
+  });
+  assert.equal(
+    (
+      await environment.pool.query(`
+        SELECT count(*)::int AS count
+        FROM reservation_requests
+        WHERE status = 'accepted'
+      `)
+    ).rows[0].count,
+    2,
+  );
+});
+
 test("migration and runtime roles must be distinct", async (t) => {
   const environment = await createMigrationEnvironment({
     branchMarker: TEST_PRODUCTION_BRANCH_ID,
@@ -1388,6 +1890,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
     "0003_reservation_start_conflict_key.sql",
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
+    "0006_reservation_duration_conflicts.sql",
   ]);
   assert.deepEqual(results[1], [
     "0001_durable_persistence.sql",
@@ -1395,6 +1898,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
     "0003_reservation_start_conflict_key.sql",
     "0004_stripe_checkout_session_guard.sql",
     "0005_reservation_session_intervals.sql",
+    "0006_reservation_duration_conflicts.sql",
   ]);
   await environment.pool.query(`
     GRANT ALL PRIVILEGES
@@ -1420,7 +1924,7 @@ test("migrations are repeatable, serialized, and grant only runtime DML", async 
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    5,
+    6,
   );
   await assertEffectiveRuntimePrivileges(
     environment.pool,
@@ -1499,7 +2003,7 @@ test("changed migration checksums fail without changing applied state", async (t
         "SELECT count(*)::int AS count FROM bgh_schema_migrations",
       )
     ).rows[0].count,
-    5,
+    6,
   );
 });
 

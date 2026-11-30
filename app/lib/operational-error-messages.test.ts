@@ -152,8 +152,8 @@ test("returns request status failure messages that state whether changes saved",
     body: "No status change was saved. Go back to admin to review the current request list.",
   });
   assert.deepEqual(getRequestStatusErrorMessage("slot_conflict"), {
-    title: "Another request is already accepted for this slot.",
-    body: "No status change was saved. Decline this request or review the accepted request first.",
+    title: "Another accepted request overlaps this time.",
+    body: "No status change was saved. Decline this request or review the overlapping accepted request first.",
   });
   assert.deepEqual(getRequestStatusErrorMessage("session_duration_required"), {
     title: "Enter a session duration before accepting.",

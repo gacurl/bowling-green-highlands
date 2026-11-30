@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { DatabaseAccess } from "../../lib/server/database";
 import { createTestDatabase } from "../../lib/test-support/postgres-test-database";
 import {
   createReservationRequestRecord,
@@ -15,6 +16,32 @@ import type { ReservationRequestRecord } from "./reservation-requests";
 
 async function createStorePath() {
   return createTestDatabase();
+}
+
+function withoutAcceptedOverlapPrecheck(
+  database: DatabaseAccess,
+): DatabaseAccess {
+  return {
+    query: database.query.bind(database),
+    transaction: (operation) =>
+      database.transaction((client) =>
+        operation({
+          query: <Row>(text: string, values?: unknown[]) => {
+            if (
+              text.includes("SELECT 1") &&
+              text.includes("session_start_minute < $4")
+            ) {
+              return Promise.resolve({
+                rowCount: 0,
+                rows: [] as Row[],
+              });
+            }
+
+            return client.query<Row>(text, values);
+          },
+        }),
+      ),
+  };
 }
 
 async function attachCheckoutSession(
@@ -979,6 +1006,41 @@ test("rejects duplicate request ids and rolls back the replacement", async () =>
   assert.deepEqual(await readReservationRequests(storePath), []);
 });
 
+test("rejects an incomplete accepted replacement and rolls back atomically", async () => {
+  const database = await createStorePath();
+  const existingRequest = await createReservationRequestRecord(
+    {
+      eventType: "farm_stay",
+      guestEmail: "existing@example.com",
+      guestName: "Existing Guest",
+      requestNotes: "",
+      requestedDates: "2026-06-16 09:00 to 09:30",
+    },
+    database,
+  );
+  const incompleteAcceptedRequest: ReservationRequestRecord = {
+    createdAt: "2026-06-17T09:00:00.000Z",
+    eventType: "retreat",
+    guestEmail: "incomplete-accepted@example.com",
+    guestName: "Incomplete Accepted Guest",
+    id: "incomplete-accepted-id",
+    requestNotes: "",
+    requestedDates: "2026-06-17 10:00",
+    status: "accepted",
+  };
+
+  await assert.rejects(
+    writeReservationRequests([incompleteAcceptedRequest], database),
+    /Accepted reservations require a complete session interval/,
+  );
+
+  const persistedRequests = await readReservationRequests(database);
+
+  assert.equal(persistedRequests.length, 1);
+  assert.equal(persistedRequests[0].id, existingRequest.id);
+  assert.equal(persistedRequests[0].status, "pending");
+});
+
 test("blocks a preferred-time request matching an accepted legacy start", async () => {
   const storePath = await createStorePath();
   const firstRequest = await createReservationRequestRecord(
@@ -1060,7 +1122,12 @@ test("database uniqueness blocks accepted legacy and preferred values with one s
   );
   await assert.rejects(
     database.query(
-      "UPDATE reservation_requests SET status = 'accepted' WHERE id = $1",
+      `
+        UPDATE reservation_requests
+        SET session_duration_minutes = 30,
+            status = 'accepted'
+        WHERE id = $1
+      `,
       [preferredRequest.id],
     ),
     /reservation_requests_one_accepted_exact_slot/,
@@ -1184,5 +1251,260 @@ test("concurrent acceptance permits only one legacy or preferred request per sta
       (request) => request.status === "accepted",
     ).length,
     1,
+  );
+});
+
+test("blocks every accepted interval overlap shape without capturing a rejected duration", async () => {
+  const database = await createStorePath();
+  const cases = [
+    {
+      acceptedDates: "2026-08-01 09:00 to 10:00",
+      candidateDates: "2026-08-01 09:30",
+      candidateDuration: 60,
+      label: "forward overlap",
+    },
+    {
+      acceptedDates: "2026-08-02 09:30 to 10:30",
+      candidateDates: "2026-08-02 09:00",
+      candidateDuration: 60,
+      label: "backward overlap",
+    },
+    {
+      acceptedDates: "2026-08-03 09:00 to 11:00",
+      candidateDates: "2026-08-03 09:30",
+      candidateDuration: 30,
+      label: "contained interval",
+    },
+    {
+      acceptedDates: "2026-08-04 09:30 to 10:00",
+      candidateDates: "2026-08-04 09:00",
+      candidateDuration: 90,
+      label: "containing interval",
+    },
+  ];
+
+  for (const overlapCase of cases) {
+    const acceptedRequest = await createReservationRequestRecord(
+      {
+        eventType: "farm_stay",
+        guestEmail: `accepted-${overlapCase.label}@example.com`,
+        guestName: "Accepted Guest",
+        requestNotes: "",
+        requestedDates: overlapCase.acceptedDates,
+      },
+      database,
+    );
+    const candidateRequest = await createReservationRequestRecord(
+      {
+        eventType: "retreat",
+        guestEmail: `candidate-${overlapCase.label}@example.com`,
+        guestName: "Candidate Guest",
+        requestNotes: "",
+        requestedDates: overlapCase.candidateDates,
+      },
+      database,
+    );
+
+    assert.equal(
+      await updateReservationRequestStatus(
+        acceptedRequest.id,
+        "accepted",
+        database,
+      ),
+      "updated",
+      overlapCase.label,
+    );
+    assert.equal(
+      await updateReservationRequestStatus(
+        candidateRequest.id,
+        "accepted",
+        database,
+        { sessionDurationMinutes: overlapCase.candidateDuration },
+      ),
+      "slot_conflict",
+      overlapCase.label,
+    );
+
+    const rejectedRequest = (await readReservationRequests(database)).find(
+      (request) => request.id === candidateRequest.id,
+    );
+
+    assert.ok(rejectedRequest, overlapCase.label);
+    assert.equal(rejectedRequest.status, "pending", overlapCase.label);
+    assert.equal(
+      rejectedRequest.sessionDurationMinutes,
+      undefined,
+      overlapCase.label,
+    );
+  }
+});
+
+test("accepts adjacent intervals on one date", async () => {
+  const database = await createStorePath();
+  const firstRequest = await createReservationRequestRecord(
+    {
+      eventType: "farm_stay",
+      guestEmail: "adjacent-first@example.com",
+      guestName: "Adjacent First Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-05 09:00 to 10:00",
+    },
+    database,
+  );
+  const secondRequest = await createReservationRequestRecord(
+    {
+      eventType: "retreat",
+      guestEmail: "adjacent-second@example.com",
+      guestName: "Adjacent Second Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-05 10:00 to 11:00",
+    },
+    database,
+  );
+
+  assert.equal(
+    await updateReservationRequestStatus(firstRequest.id, "accepted", database),
+    "updated",
+  );
+  assert.equal(
+    await updateReservationRequestStatus(secondRequest.id, "accepted", database),
+    "updated",
+  );
+  assert.equal(
+    (await readReservationRequests(database)).filter(
+      (request) => request.status === "accepted",
+    ).length,
+    2,
+  );
+});
+
+test("maps the named accepted-overlap constraint to slot conflict", async () => {
+  const database = await createStorePath();
+  const acceptedRequest = await createReservationRequestRecord(
+    {
+      eventType: "farm_stay",
+      guestEmail: "constraint-accepted@example.com",
+      guestName: "Constraint Accepted Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-06 09:00 to 10:00",
+    },
+    database,
+  );
+  const overlappingRequest = await createReservationRequestRecord(
+    {
+      eventType: "retreat",
+      guestEmail: "constraint-overlap@example.com",
+      guestName: "Constraint Overlap Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-06 09:30 to 10:30",
+    },
+    database,
+  );
+
+  assert.equal(
+    await updateReservationRequestStatus(
+      acceptedRequest.id,
+      "accepted",
+      database,
+    ),
+    "updated",
+  );
+  assert.equal(
+    await updateReservationRequestStatus(
+      overlappingRequest.id,
+      "accepted",
+      withoutAcceptedOverlapPrecheck(database),
+    ),
+    "slot_conflict",
+  );
+  assert.equal(
+    (await readReservationRequests(database)).find(
+      (request) => request.id === overlappingRequest.id,
+    )?.status,
+    "pending",
+  );
+});
+
+test("concurrent overlapping acceptance permits exactly one interval per date", async () => {
+  const database = await createStorePath();
+  const firstRequest = await createReservationRequestRecord(
+    {
+      eventType: "farm_stay",
+      guestEmail: "overlap-first@example.com",
+      guestName: "Overlap First Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-07 09:00 to 10:00",
+    },
+    database,
+  );
+  const secondRequest = await createReservationRequestRecord(
+    {
+      eventType: "retreat",
+      guestEmail: "overlap-second@example.com",
+      guestName: "Overlap Second Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-07 09:30",
+    },
+    database,
+  );
+
+  const results = await Promise.all([
+    updateReservationRequestStatus(firstRequest.id, "accepted", database),
+    updateReservationRequestStatus(secondRequest.id, "accepted", database, {
+      sessionDurationMinutes: 60,
+    }),
+  ]);
+
+  assert.deepEqual(results.sort(), ["slot_conflict", "updated"]);
+  const requests = await readReservationRequests(database);
+
+  assert.equal(
+    requests.filter((request) => request.status === "accepted").length,
+    1,
+  );
+  const secondStoredRequest = requests.find(
+    (request) => request.id === secondRequest.id,
+  );
+
+  assert.ok(secondStoredRequest);
+  if (secondStoredRequest.status === "pending") {
+    assert.equal(secondStoredRequest.sessionDurationMinutes, undefined);
+  }
+});
+
+test("concurrent adjacent acceptance permits both intervals", async () => {
+  const database = await createStorePath();
+  const firstRequest = await createReservationRequestRecord(
+    {
+      eventType: "farm_stay",
+      guestEmail: "concurrent-adjacent-first@example.com",
+      guestName: "Concurrent Adjacent First Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-08 09:00 to 10:00",
+    },
+    database,
+  );
+  const secondRequest = await createReservationRequestRecord(
+    {
+      eventType: "retreat",
+      guestEmail: "concurrent-adjacent-second@example.com",
+      guestName: "Concurrent Adjacent Second Guest",
+      requestNotes: "",
+      requestedDates: "2026-08-08 10:00 to 11:00",
+    },
+    database,
+  );
+
+  const results = await Promise.all([
+    updateReservationRequestStatus(firstRequest.id, "accepted", database),
+    updateReservationRequestStatus(secondRequest.id, "accepted", database),
+  ]);
+
+  assert.deepEqual(results.sort(), ["updated", "updated"]);
+  assert.equal(
+    (await readReservationRequests(database)).filter(
+      (request) => request.status === "accepted",
+    ).length,
+    2,
   );
 });
