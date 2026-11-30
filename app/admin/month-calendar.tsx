@@ -344,8 +344,18 @@ export async function saveSelectedDateAvailability(
 const scheduleInputClass =
   "min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-2 text-[#2B2922]";
 
-const quarterHourStarts = Array.from({ length: 96 }, (_, index) => index * 15);
-const quarterHourEnds = quarterHourStarts.map((minute) => minute + 15);
+const hours = Array.from({ length: 12 }, (_, index) => index + 1);
+const quarterHourMinutes = [0, 15, 30, 45];
+
+export function toScheduleMinute(
+  hour: number,
+  minute: number,
+  period: "AM" | "PM",
+  boundary: "Start Time" | "End Time",
+) {
+  const minuteOfDay = (hour % 12 + (period === "PM" ? 12 : 0)) * 60 + minute;
+  return minuteOfDay === 0 && boundary === "End Time" ? 1440 : minuteOfDay;
+}
 
 function ScheduleTimeSelect({
   boundary,
@@ -358,27 +368,54 @@ function ScheduleTimeSelect({
   value: number;
   onChange: (minute: number) => void;
 }) {
-  const choices = boundary === "Start Time" ? quarterHourStarts : quarterHourEnds;
-  const minutes = choices.includes(savedMinute)
-    ? choices
-    : [...choices, savedMinute].sort((first, second) => first - second);
+  const hourOfDay = Math.floor(value / 60) % 24;
+  const hour = hourOfDay % 12 || 12;
+  const minute = value % 60;
+  const period = hourOfDay < 12 ? "AM" : "PM";
+  const savedMinuteOfHour = savedMinute % 60;
+  const minutes = quarterHourMinutes.includes(savedMinuteOfHour)
+    ? quarterHourMinutes
+    : [...quarterHourMinutes, savedMinuteOfHour].sort((first, second) => first - second);
+  const selectClass =
+    "min-h-11 rounded-xl border border-[#CFC3AE] bg-white px-2 text-[#2B2922]";
 
   return (
-    <label className="space-y-1 text-sm font-medium">
-      <span className="block">{boundary}</span>
-      <select
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className={scheduleInputClass}
-        aria-describedby="arrival-preview"
-      >
-        {minutes.map((minute) => (
-          <option key={minute} value={minute}>
-            {formatClockTime(minute)}{minute === 1440 ? " (end of day)" : ""}
-          </option>
-        ))}
-      </select>
-    </label>
+    <fieldset className="min-w-0 space-y-1 text-sm font-medium">
+      <legend>{boundary}</legend>
+      <div className="flex flex-wrap gap-2">
+        <select
+          aria-label={`${boundary} hour`}
+          aria-describedby="arrival-preview"
+          value={hour}
+          onChange={(event) => onChange(toScheduleMinute(Number(event.target.value), minute, period, boundary))}
+          className={selectClass}
+        >
+          {hours.map((option) => <option key={option} value={option}>{option}</option>)}
+        </select>
+        <select
+          aria-label={`${boundary} minute`}
+          aria-describedby="arrival-preview"
+          value={minute}
+          onChange={(event) => onChange(toScheduleMinute(hour, Number(event.target.value), period, boundary))}
+          className={selectClass}
+        >
+          {minutes.map((option) => (
+            <option key={option} value={option}>{String(option).padStart(2, "0")}</option>
+          ))}
+        </select>
+        <select
+          aria-label={`${boundary} period`}
+          aria-describedby="arrival-preview"
+          value={period}
+          onChange={(event) => onChange(toScheduleMinute(hour, minute, event.target.value === "PM" ? "PM" : "AM", boundary))}
+          className={selectClass}
+        >
+          <option value="AM">AM</option>
+          <option value="PM">PM</option>
+        </select>
+      </div>
+      {value === 1440 ? <p className="text-xs">Midnight at end of day</p> : null}
+    </fieldset>
   );
 }
 
@@ -441,7 +478,7 @@ export function ArrivalScheduleEditor({
       }}
     >
       <fieldset disabled={isSaving} className="space-y-4">
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <ScheduleTimeSelect
             boundary="Start Time"
             savedMinute={savedStart}

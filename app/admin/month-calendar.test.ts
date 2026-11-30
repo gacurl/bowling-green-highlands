@@ -15,6 +15,7 @@ import {
   MonthCalendar,
   parseStartTimeValue,
   saveSelectedDateAvailability,
+  toScheduleMinute,
   type AvailabilityUpdate,
   updateSelectedDates,
 } from "./month-calendar";
@@ -342,35 +343,54 @@ test("reopens exact saved arrival times and handles midnight and custom duration
       sessionDurationMinutes: 21, arrivalMinutes: [1327, 1419],
     },
   }));
-  assert.match(markup, /<option value="1440" selected="">12:00 AM \(end of day\)<\/option>/);
+  assert.equal(selectedScheduleValue(markup, "End Time hour"), "12");
+  assert.equal(selectedScheduleValue(markup, "End Time minute"), "0");
+  assert.equal(selectedScheduleValue(markup, "End Time period"), "AM");
+  assert.match(markup, /Midnight at end of day/);
   assert.match(markup, /value="21"/);
   assert.match(markup, /22:07, 23:39/);
   assert.match(markup, /10:07 PM, 11:39 PM/);
 });
 
-function getScheduleTimeChoices(markup: string, field: "Start Time" | "End Time") {
-  const select = markup.match(new RegExp(`${field}</span><select[^>]*>([\\s\\S]*?)</select>`));
+function getScheduleTimeChoices(markup: string, field: string) {
+  const select = markup.match(new RegExp(`<select aria-label="${field}"[^>]*>([\\s\\S]*?)</select>`));
   assert.ok(select, `Expected a dropdown for ${field}`);
   return Array.from(
-    select[1].matchAll(/<option value="(\d+)"( selected="")?>([^<]+)<\/option>/g),
-    ([, minute, selected, label]) => ({ minute: Number(minute), selected: Boolean(selected), label }),
+    select[1].matchAll(/<option value="([^"]+)"( selected="")?>([^<]+)<\/option>/g),
+    ([, value, selected, label]) => ({ value, selected: Boolean(selected), label }),
   );
 }
 
-test("offers every quarter hour in AM/PM with distinct start and end midnight boundaries", () => {
+function selectedScheduleValue(markup: string, field: string) {
+  return getScheduleTimeChoices(markup, field).find(({ selected }) => selected)?.value;
+}
+
+test("shows labeled hour, quarter-hour minute, and AM/PM selectors for both boundaries", () => {
   const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
     date: "2026-11-04", isSaving: false, onSave() {},
   }));
   assert.doesNotMatch(markup, /type="time"/);
-  const start = getScheduleTimeChoices(markup, "Start Time");
-  const end = getScheduleTimeChoices(markup, "End Time");
-  assert.deepEqual(start.map(({ minute }) => minute), Array.from({ length: 96 }, (_, i) => i * 15));
-  assert.deepEqual(end.map(({ minute }) => minute), Array.from({ length: 96 }, (_, i) => (i + 1) * 15));
-  assert.equal(start[0].label, "12:00 AM");
-  assert.equal(start[48].label, "12:00 PM");
-  assert.equal(end.at(-1)?.label, "12:00 AM (end of day)");
-  assert.deepEqual(start.filter(({ selected }) => selected).map(({ minute }) => minute), [540]);
-  assert.deepEqual(end.filter(({ selected }) => selected).map(({ minute }) => minute), [660]);
+  for (const [boundary, hour] of [["Start Time", "9"], ["End Time", "11"]]) {
+    const labels = (part: string) =>
+      getScheduleTimeChoices(markup, `${boundary} ${part}`).map(({ label }) => label);
+    assert.deepEqual(labels("hour"), Array.from({ length: 12 }, (_, index) => String(index + 1)));
+    assert.deepEqual(labels("minute"), ["00", "15", "30", "45"]);
+    assert.deepEqual(labels("period"), ["AM", "PM"]);
+    assert.equal(selectedScheduleValue(markup, `${boundary} hour`), hour);
+    assert.equal(selectedScheduleValue(markup, `${boundary} minute`), "0");
+    assert.equal(selectedScheduleValue(markup, `${boundary} period`), "AM");
+  }
+});
+
+test("converts noon, midnight and off-grid clock components to the correct boundaries", () => {
+  assert.equal(toScheduleMinute(12, 0, "AM", "Start Time"), 0);
+  assert.equal(toScheduleMinute(12, 0, "AM", "End Time"), 1440);
+  assert.equal(toScheduleMinute(12, 15, "AM", "End Time"), 15);
+  assert.equal(toScheduleMinute(12, 0, "PM", "Start Time"), 720);
+  assert.equal(toScheduleMinute(12, 0, "PM", "End Time"), 720);
+  assert.equal(toScheduleMinute(11, 45, "PM", "End Time"), 1425);
+  assert.equal(toScheduleMinute(9, 7, "AM", "Start Time"), 547);
+  assert.equal(toScheduleMinute(10, 48, "AM", "End Time"), 648);
 });
 
 test("reopening preserves off-grid boundaries, manual arrivals, and custom duration", () => {
@@ -381,11 +401,14 @@ test("reopening preserves off-grid boundaries, manual arrivals, and custom durat
       sessionDurationMinutes: 21, arrivalMinutes: [547, 627],
     },
   }));
-  for (const [field, minute, label] of [
-    ["Start Time", 547, "9:07 AM"], ["End Time", 648, "10:48 AM"],
-  ] as const) {
-    const offGrid = getScheduleTimeChoices(markup, field).filter((option) => option.minute % 15 !== 0);
-    assert.deepEqual(offGrid, [{ minute, label, selected: true }]);
+  for (const [boundary, hour, minute, label] of [
+    ["Start Time", "9", "7", "07"], ["End Time", "10", "48", "48"],
+  ]) {
+    const offGrid = getScheduleTimeChoices(markup, `${boundary} minute`)
+      .filter((option) => Number(option.value) % 15 !== 0);
+    assert.deepEqual(offGrid, [{ value: minute, label, selected: true }]);
+    assert.equal(selectedScheduleValue(markup, `${boundary} hour`), hour);
+    assert.equal(selectedScheduleValue(markup, `${boundary} period`), "AM");
   }
   assert.match(markup, /value="21"/);
   assert.match(markup, /09:07, 10:27/);
