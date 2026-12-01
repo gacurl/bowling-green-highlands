@@ -1,286 +1,121 @@
 # Bowling Green Highlands — System Truths
 
-## Purpose
+## 1. Product and experience
 
-This document defines the immutable operational truths of the Bowling Green Highlands system.
+Bowling Green Highlands is a lightweight reservation and availability system
+for a working farm. Operators control availability and decide which requests
+to accept. Keep the product focused on this work. Recurring scheduling,
+drag-and-drop calendars, and advanced booking rules are outside the model.
 
-These truths exist to prevent:
+The guest flow is `landing → reserve → confirmation`. Confirmation acknowledges
+a submitted request. The interface must make the current state and next action
+clear, including when a request is pending, accepted, or declined. Preserve one
+primary action per screen, simple controls, and fast operator tasks. Follow the
+UX lenses and guest and operator 30-second gates in [AGENTS.md](../AGENTS.md).
 
-- feature drift
-- booking-platform sprawl
-- unnecessary complexity
-- operator confusion
-- misleading system behavior
+## 2. Reservation lifecycle and snapshots
 
-If implementation convenience conflicts with these truths:
+- A successful submission persists a **pending** request before attempting email
+  delivery. An email failure can leave a saved request. Pending requests do not
+  consume capacity or block other requests.
+- Only an operator can transition a pending request to **accepted** or
+  **declined**. Submission, email delivery, and payment do not accept a request.
+- A canonical session snapshot records the requested farm-local date and start
+  minute, with the authoritative session duration when known. Explicit-mode
+  submission captures the duration from the server-validated offer. Availability
+  edits preserve the original request and its snapshot.
+- A legacy request can carry a reliable date and start with no duration.
+  Acceptance requires the operator to supply a valid duration explicitly.
+  The system captures it only if acceptance succeeds. A request without a
+  reliable date and start cannot be accepted. Decline remains available.
 
-> the truths win.
+## 3. Availability and farm-local time
 
----
+The operator owns one availability record per date. Unconfigured and blocked
+dates are unavailable. Public choices, Admin scheduling, and server validation
+derive from the same availability data.
 
-# Product Identity
+| Implemented mode | Availability rule |
+|---|---|
+| Legacy | An available date has an operating window. A guest may request a preferred start under the legacy validation rules. A window supplies neither specific offered arrivals nor an authoritative session duration. |
+| Explicit | An available date has an operating window, one session duration, and a saved list of offered arrivals. A date is requestable only when at least one valid offered session remains clear of accepted intervals. Legacy window-only writes cannot publish availability in this mode. |
 
-Bowling Green Highlands is:
+Owners can enter arrivals manually or generate a list from the operating
+window. Both methods use the same validation. Generation defaults to an
+interval equal to the session duration and permits longer intervals. The saved
+arrival list governs public choices. Sessions must be distinct, nonoverlapping,
+and fully contained in the window. A session may finish exactly at End Time.
+Replacing a legacy operating window in explicit mode requires owner
+confirmation under the shared date lock.
 
-> a lightweight operational reservation and availability system for a working farm.
+Session dates and start minutes are farm-local wall-clock values in
+`America/New_York`. Preserve the chosen local date and time through persistence
+and display. End-of-day midnight is a finish boundary. Explicit offer validation
+rejects ambiguous or nonexistent local session boundaries and sessions that
+cross a daylight-saving offset change.
 
-It is NOT:
+## 4. Submission, acceptance, and conflicts
 
-- a generic booking platform
-- a full event-management system
-- a CMS-first product
-- an enterprise scheduling platform
+- In explicit mode, the server verifies the signed selection of date, start,
+  and shown duration. Under the shared date lock, it checks the current offer
+  and accepted intervals again and saves the authoritative snapshot in the
+  same transaction. A removed start, changed duration, or new accepted overlap
+  makes an earlier selection stale.
+- Acceptance rechecks accepted interval conflicts under the same date lock.
+  In explicit mode, it also rechecks that the original request still matches
+  the current offer. A changed offer is distinct from a conflict with an
+  accepted session. Restore the original offer before accepting, or decline
+  and ask the guest to submit a fresh request. Decline does not require a
+  current offer or duration.
+- The database protects accepted session snapshots and prevents overlapping
+  accepted intervals on the same date. Adjacent intervals may share an end and
+  start boundary. Scheduling changes never rewrite accepted sessions.
+- Protect these invariants with focused regression coverage for availability,
+  stale requests, conflict handling, reservation integrity, and payment
+  verification. Follow [AGENTS.md](../AGENTS.md) for execution and evidence rules.
 
----
+## 5. Payments
 
-# Core Operational Truths
+Stripe Checkout is implemented for eligible accepted, unpaid requests.
+A signed Stripe webhook for the current Checkout Session can update payment
+state after verification. A Checkout redirect supplies no proof of payment.
+Acceptance and payment remain separate states.
 
-## Reservations are request-based
+Use the [Production deployment gate](production-deployment-gate.md) for
+Stripe environment isolation, go-live approval, and hosted verification.
+Implementation alone establishes neither live payment configuration nor
+successful live payment verification.
 
-Reservations are requests until explicitly accepted by the operator.
+## 6. Activation, reconciliation, and rollback
 
-The system must never imply automatic booking confirmation unless true.
-No payment or submit action may be treated as booking confirmation.
-
----
-
-## Operators control availability
-
-Operator-controlled availability is the source of truth.
-
-Public availability must always derive from operator availability state.
-Unconfigured dates are unavailable by default.
-
----
-
-## Blocked dates cannot be requested
-
-Dates marked unavailable must not appear selectable publicly.
-
-Public users must never be able to request blocked dates.
-
----
-
-## Availability truth stays explicit
-
-Availability state must be explicit and operator-owned.
-
-The UI and backend must never infer hidden availability from unrelated actions.
-
----
-
-## Date-level simplicity is intentional
-
-The MVP uses one operator-controlled availability record per date. The current
-reservation flow validates preferred times against legacy operating windows.
-Those windows do not imply specific arrivals or a visit duration.
-
-The explicit arrival model stores an operating window, one session duration,
-and the arrival times the owner chooses to offer. Owners can enter times
-individually or generate a list from their window. Generated arrivals are
-spaced by the session duration by default, and owners can choose a longer
-interval. Every session must fit within the window without overlapping
-another offered session.
-
-The public flow will use explicit offers after the integrated cutover.
-Owners must configure dates they intend to offer. Blocked dates and dates
-without configured offers will be unavailable in that flow. Offered arrivals
-allow guests to submit requests. A request does not reserve capacity or confirm
-a reservation. Accepted session intervals determine which offers conflict.
-
-### Production cutover
-
-The server enables explicit scheduling in Vercel Production only when
+Explicit scheduling in Vercel Production requires both
 `VERCEL_ENV=production` and `BGH_PRODUCTION_PUBLIC_ARRIVALS=1`. A missing or
 invalid flag leaves Production on the legacy path. Preview and isolated tests
-use their own flags. The public form, submission, Admin availability writes,
-and Admin acceptance share the same gate.
+have independent gates. The public page, submission, Admin scheduling, and
+Admin acceptance share the gate. These are implemented capabilities. Record the
+deployed build, effective mode, and observed behavior separately in release
+evidence.
 
-1. **Reconcile future availability.** Verify migration `0007` on the intended
-   Production database and inventory available legacy windows from the current
-   farm-local date onward. Record the original availability rows. For each
-   legacy date, have the owner approve exact arrivals and a session duration
-   or explicitly block the date. Preserve existing explicit schedules and
-   reservation records. Operating-window length supplies no visit duration.
+1. **Inventory and reconcile.** Verify migration `0007` on the intended
+   Production database. Inventory available legacy windows from the current
+   farm-local date onward and record their original rows. Have the owner
+   approve exact arrivals and a session duration for each date, or explicitly
+   block it. Preserve existing explicit schedules, reservation records, and
+   payment state. Never infer visit duration from a legacy window.
 2. **Pause writes before conversion.** Pause public submissions, Admin
    availability writes, and Admin acceptance, including writes from older
-   deployments that can reach the same database. If that pause cannot be
-   verified, stop the cutover. Apply only the approved choices using shared
-   schedule validation and date-scoped persistence. Verify zero unresolved
-   future legacy windows and review dates with no arrival left after accepted
+   deployments that can reach the same database. Stop the cutover if the
+   pause cannot be verified. Apply only approved choices using shared
+   validation and date-scoped persistence. Verify zero unresolved future
+   legacy windows and review dates with no arrivals left after accepted
    overlaps are removed.
-3. **Activate and verify.** With separate authorization, set the exact flag
-   on the intended Production deployment while writes remain paused.
-   Verify guest arrival choices, the rejection of legacy Admin publish
-   payloads, and the treatment of changed pending requests before reopening
-   writes. To accept a changed offer, restore the requested arrival and
-   duration or decline and ask the guest to submit a new request.
-4. **Roll back with writes paused.** Before the activated flow admits writes,
-   reverse only the reconciliation changes using the recorded availability
-   rows if returning to legacy mode. After the flow admits writes, preserve
-   explicit schedules, reservation snapshots, and payment state. Prefer a
-   verified build that supports explicit mode. Disabling the flag alone
-   would hide converted schedules and restore legacy acceptance rules.
-
-The system intentionally avoids:
-
-- recurring scheduling
-- drag-and-drop calendars
-- advanced scheduling rules
-- booking-platform behavior that increases operator complexity
-
----
-
-# UX Truths
-
-## One primary action per screen
-
-Every screen should make the next action obvious within seconds.
-
-Avoid competing actions and unnecessary decisions.
-
----
-
-## Simplicity is more important than feature depth
-
-Prefer:
-
-- fewer controls
-- fewer words
-- fewer states
-- fewer decisions
-
-The system should feel calm and understandable immediately.
-
----
-
-## The system should not require instruction
-
-Users should understand:
-
-- availability
-- reservation requests
-- operator actions
-
-without training or explanation.
-
----
-
-## Operator speed matters more than feature richness
-
-Operators should be able to:
-
-- view availability
-- block/unblock dates
-- review requests
-
-within seconds.
-
----
-
-## The UI must not pretend
-
-The interface must never imply behavior that does not actually exist.
-
-Avoid:
-
-- fake persistence
-- misleading confirmation states
-- unsupported workflow implications
-- placeholder operational language in production flows
-- auto-booking behavior when the system is request-based
-
----
-
-# Architecture Truths
-
-## Structured systems over flexible systems
-
-Prefer:
-
-- constrained workflows
-- structured content
-- controlled inputs
-- predictable behavior
-
-Avoid:
-
-- arbitrary builders
-- highly dynamic systems
-- speculative abstractions
-
----
-
-## Shared truth layers are required
-
-Public availability, operator availability, and reservation integrity must derive from shared system truth.
-
-Avoid duplicated availability logic.
-Do not split truth between frontend assumptions and backend persistence.
-
----
-
-## MVP-first development is mandatory
-
-Build only what is necessary to prove operational value.
-
-Avoid premature:
-
-- dashboards
-- analytics
-- automation
-- CMS expansion
-- account systems
-- enterprise workflows
-
----
-
-# Workflow Truths
-
-## Every issue must be atomic
-
-Issues should:
-
-- solve one problem
-- have clear operational value
-- avoid mixed concerns
-
----
-
-## Working behavior is more important than architectural elegance
-
-Definition of done:
-
-- behavior works
-- user flow is clear
-- trust is preserved
-- regressions are avoided
-
----
-
-## Regression protection matters
-
-Critical operational flows must be protected with tests before complexity expands.
-
-Especially:
-
-- availability
-- reservation integrity
-- payment verification
-- conflict prevention
-
----
-
-# Final Truth
-
-If a feature increases:
-
-- confusion
-- cognitive load
-- operator hesitation
-- workflow friction
-- maintenance burden
-
-without significantly improving operational value:
-
-> it should not be added.
+3. **Activate and verify.** With separate authorization, enable the exact
+   flag on the intended Production deployment while writes remain paused.
+   Verify guest arrival choices, rejection of legacy Admin publishing, and
+   the treatment of changed pending requests before reopening writes.
+4. **Roll back with writes paused.** Before admitting writes in explicit mode,
+   reverse only reconciliation changes using the recorded rows if returning to
+   legacy mode. After explicit writes begin, preserve the saved schedules,
+   reservation snapshots, and payment state. Prefer a verified build that
+   supports explicit mode. Disabling the flag alone hides converted schedules
+   and restores legacy acceptance rules.
