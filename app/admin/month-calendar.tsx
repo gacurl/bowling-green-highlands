@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   generateArrivalMinutes,
   normalizeOfferedArrivalSchedule,
@@ -427,12 +427,20 @@ export function ArrivalScheduleEditor({
   convertingLegacy = false,
   isSaving,
   onSave,
+  seasonal,
 }: {
   date: string;
   convertingLegacy?: boolean;
   availability?: OperatorDayAvailability;
   isSaving: boolean;
   onSave: (update: OfferedArrivalUpdate) => void;
+  seasonal?: {
+    fields: ReactNode;
+    feedback: ReactNode;
+    actionLabel: string;
+    ready: boolean;
+    onDraftChange: () => void;
+  };
 }) {
   const savedArrivals = availability?.arrivalMinutes;
   const savedStart = availability?.startMinute ?? 540;
@@ -474,9 +482,10 @@ export function ArrivalScheduleEditor({
   return (
     <form
       className="mt-5 space-y-4"
+      onChange={seasonal?.onDraftChange}
       onSubmit={(event) => {
         event.preventDefault();
-        if (schedule && !isSaving) {
+        if (schedule && !isSaving && (seasonal?.ready ?? true)) {
           const { arrivalMinutes, endMinute, sessionDurationMinutes, startMinute } = schedule;
           onSave({
             arrivalMinutes, endMinute, sessionDurationMinutes, startMinute, mode: "available",
@@ -486,6 +495,7 @@ export function ArrivalScheduleEditor({
       }}
     >
       <fieldset disabled={isSaving} className="space-y-4">
+        {seasonal?.fields}
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <ScheduleTimeSelect
             boundary="Start Time"
@@ -549,11 +559,176 @@ export function ArrivalScheduleEditor({
           <>Offered arrivals (Eastern Time) {schedule.arrivalMinutes.map(formatClockTime).join(", ")}</>
         ) : error}
       </p>
-      <button type="submit" disabled={isSaving || !schedule}
+      {seasonal?.feedback}
+      <button type="submit" disabled={isSaving || !schedule || seasonal?.ready === false}
         className="min-h-11 rounded-full bg-[#2F4A35] px-4 py-2 text-sm font-medium text-[#FFF8EA] disabled:opacity-60">
-        {convertingLegacy ? "Save arrivals and replace public hours" : "Save arrival schedule"}
+        {seasonal?.actionLabel ?? (convertingLegacy ? "Save arrivals and replace public hours" : "Save arrival schedule")}
       </button>
     </form>
+  );
+}
+
+type SeasonalPreview = {
+  newCount: number;
+  configuredCount: number;
+  blockedCount: number;
+  fingerprint: string;
+};
+
+const FULL_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+// The template uses an ordinary date. The server checks every eligible season date.
+const SCHEDULE_TEMPLATE_DATE = "2000-01-03";
+
+export function SeasonalScheduleEditor({
+  isSaving,
+  onBusyChange,
+  onSaved,
+}: {
+  isSaving: boolean;
+  onBusyChange: (busy: boolean) => void;
+  onSaved: (dates: string[], schedule: OfferedArrivalUpdate) => void;
+}) {
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [weekdays, setWeekdays] = useState([0, 6]);
+  const [preview, setPreview] = useState<SeasonalPreview | null>(null);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [calendarNeedsRefresh, setCalendarNeedsRefresh] = useState(false);
+  const requestInProgress = useRef(false);
+  const savingPreview = preview && preview.newCount > 0 ? preview : null;
+
+  async function submitSeason(update: OfferedArrivalUpdate) {
+    if (requestInProgress.current || !startDate || !endDate || weekdays.length === 0) return;
+
+    requestInProgress.current = true;
+    onBusyChange(true);
+    setError("");
+    setMessage("");
+
+    const { startMinute, endMinute, sessionDurationMinutes, arrivalMinutes } = update;
+    const schedule = { startMinute, endMinute, sessionDurationMinutes, arrivalMinutes };
+
+    try {
+      const response = await fetch("/admin/availability/seasonal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: savingPreview ? "save" : "preview",
+          startDate, endDate, weekdays, schedule,
+          fingerprint: savingPreview?.fingerprint,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setPreview(null);
+        if (savingPreview && response.status >= 500) setCalendarNeedsRefresh(true);
+        setError(typeof result.error === "string" ? result.error : "Preview the season again before saving.");
+        return;
+      }
+
+      if (savingPreview) {
+        const dates: unknown = result.createdDates;
+        if (!Array.isArray(dates) || dates.length !== savingPreview.newCount ||
+          !dates.every((date) => typeof date === "string")) {
+          throw new Error("Unconfirmed seasonal save");
+        }
+        setPreview(null);
+        onSaved(dates, update);
+        setMessage(dates.length === 1 ? "Schedule saved for 1 date." : `Schedules saved for ${dates.length} dates.`);
+        return;
+      }
+      if (typeof result.fingerprint !== "string" ||
+        !["newCount", "configuredCount", "blockedCount"].every((key) =>
+          Number.isInteger(result[key]) && result[key] >= 0)) {
+        throw new Error("Invalid seasonal preview");
+      }
+      setPreview(result as SeasonalPreview);
+    } catch {
+      setPreview(null);
+      if (savingPreview) setCalendarNeedsRefresh(true);
+      setError(savingPreview
+        ? "The save could not be confirmed. Preview the season again before retrying."
+        : "The season could not be previewed. Try again.");
+    } finally {
+      requestInProgress.current = false;
+      onBusyChange(false);
+    }
+  }
+
+  return (
+    <section className="mt-4 rounded-2xl border border-[#D8CDBA] bg-white p-4" aria-labelledby="seasonal-heading">
+      <h3 id="seasonal-heading" className="text-lg font-semibold">Seasonal availability</h3>
+      <p className="text-sm text-[#5F604E]">Apply one schedule to new dates. Configured and blocked dates stay as they are.</p>
+      <ArrivalScheduleEditor
+        date={SCHEDULE_TEMPLATE_DATE}
+        isSaving={isSaving}
+        onSave={submitSeason}
+        seasonal={{
+          actionLabel: savingPreview
+            ? isSaving ? "Saving season…" : "Save season"
+            : isSaving ? "Previewing season…" : "Preview season",
+          ready: Boolean(startDate && endDate && weekdays.length),
+          onDraftChange: () => {
+            setPreview(null);
+            setError("");
+            setMessage("");
+          },
+          fields: (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1 text-sm font-medium">
+                  <span className="block">Season Start Date</span>
+                  <input type="date" required value={startDate} onChange={(event) => setStartDate(event.target.value)}
+                    className={scheduleInputClass} />
+                </label>
+                <label className="block space-y-1 text-sm font-medium">
+                  <span className="block">Season End Date</span>
+                  <input type="date" required min={startDate || undefined} value={endDate}
+                    onChange={(event) => setEndDate(event.target.value)} className={scheduleInputClass} />
+                </label>
+              </div>
+              <fieldset>
+                <legend className="text-sm font-medium">Days of the week</legend>
+                <div className="flex flex-wrap gap-x-3">
+                  {WEEKDAY_LABELS.map((day, index) => (
+                    <label key={day} className="flex min-h-11 items-center gap-1.5 text-sm">
+                      <input type="checkbox" checked={weekdays.includes(index)}
+                        aria-label={FULL_WEEKDAYS[index]}
+                        onChange={(event) => setWeekdays((current) => event.target.checked
+                          ? [...current, index]
+                          : current.filter((weekday) => weekday !== index))} />
+                      {day}
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            </>
+          ),
+          feedback: (
+            <>
+              <div aria-live="polite" aria-atomic="true" className="text-sm">
+                {preview ? (
+                  <>
+                    <dl className="grid gap-2 sm:grid-cols-3">
+                      <div><dt>New dates receiving schedules</dt><dd>{preview.newCount}</dd></div>
+                      <div><dt>Configured dates kept</dt><dd>{preview.configuredCount}</dd></div>
+                      <div><dt>Blocked dates kept</dt><dd>{preview.blockedCount}</dd></div>
+                    </dl>
+                    {preview.newCount === 0 ? <p className="mt-2">No new dates to schedule.</p> : null}
+                  </>
+                ) : message}
+              </div>
+              {error ? <p role="alert" className="text-sm text-red-700">{error}</p> : null}
+              {calendarNeedsRefresh ? (
+                <button type="button" disabled={isSaving} onClick={() => window.location.reload()}
+                  className="min-h-11 text-sm underline">Refresh calendar to see any saved dates</button>
+              ) : null}
+            </>
+          ),
+        }}
+      />
+    </section>
   );
 }
 
@@ -568,6 +743,7 @@ export function MonthCalendar({
   const [dayAvailability, setDayAvailability] =
     useState<Record<string, OperatorDayAvailability>>(initialAvailability);
   const [selectedDates, setSelectedDates] = useState<string[]>([]);
+  const [showSeasonal, setShowSeasonal] = useState(false);
   const [selectedStartTime, setSelectedStartTime] = useState("");
   const [selectedDurationMinutes, setSelectedDurationMinutes] = useState<
     number | null
@@ -759,6 +935,7 @@ export function MonthCalendar({
     setSaveError(null);
     setScheduleError(null);
     setEditPublicHours(false);
+    setShowSeasonal(false);
     setSelectedDates(nextSelectedDates);
     setWindowDraftForDates(nextSelectedDates);
   }
@@ -845,17 +1022,52 @@ export function MonthCalendar({
             Select month
           </button>
         ) : null}
+        {explicitMode ? (
+          <button
+            type="button"
+            disabled={isSaving}
+            aria-expanded={showSeasonal}
+            onClick={() => {
+              setSelectedDates([]);
+              setShowSeasonal(!showSeasonal);
+            }}
+            className="min-h-11 rounded-full border border-[#CFC3AE] bg-white px-4 text-sm font-medium"
+          >
+            {showSeasonal ? "Close seasonal setup" : "Set up a season"}
+          </button>
+        ) : null}
         <p
           aria-live="polite"
           aria-atomic="true"
           className="text-sm font-medium text-[#2B2922]"
         >
           {formatSelectedDateCount(selectedCount)}
-          {isSaving ? (
+          {isSaving && !showSeasonal ? (
             <span className="ml-2 text-[#5F604E]">Saving availability…</span>
           ) : null}
         </p>
       </div>
+      {showSeasonal ? (
+        <SeasonalScheduleEditor
+          isSaving={isSaving}
+          onBusyChange={setIsSaving}
+          onSaved={(dates, schedule) => {
+            setDayAvailability((current) => {
+              const next = { ...current };
+              for (const date of dates) {
+                next[date] = {
+                  mode: "available",
+                  startMinute: schedule.startMinute,
+                  durationMinutes: schedule.endMinute - schedule.startMinute,
+                  sessionDurationMinutes: schedule.sessionDurationMinutes,
+                  arrivalMinutes: schedule.arrivalMinutes,
+                };
+              }
+              return next;
+            });
+          }}
+        />
+      ) : null}
       <div className="mt-6" aria-label="Month calendar">
         <div className="flex gap-2">
           <div className="grid min-w-0 flex-1 grid-cols-7 gap-1.5 sm:gap-2">

@@ -1,8 +1,14 @@
+import { createHash } from "node:crypto";
 import {
   isOperatorAvailabilityDate,
   normalizeOfferedArrivalSchedule,
   type OfferedArrivalSchedule,
 } from "./offered-arrivals";
+import {
+  getSeasonalDates,
+  SeasonalValidationError,
+  type SeasonalDateSelection,
+} from "./seasonal-dates";
 import {
   getDatabase,
   type DatabaseAccess,
@@ -368,4 +374,105 @@ export async function setOperatorDateOfferedArrivals(
     },
     database,
   );
+}
+
+export type SeasonalAvailabilityDraft = SeasonalDateSelection & {
+  schedule: Omit<OfferedArrivalSchedule, "date">;
+};
+
+export class StaleSeasonalPreviewError extends Error {}
+
+async function buildSeasonalPreview(
+  client: DatabaseQueryable,
+  draft: SeasonalAvailabilityDraft,
+  dates: readonly string[],
+) {
+  const { rows } = await client.query<Pick<AvailabilityRow, "availability_date" | "mode">>(
+    `SELECT availability_date::text AS availability_date, mode
+     FROM operator_availability WHERE availability_date = ANY($1::date[])`,
+    [dates],
+  );
+  const modes = new Map(rows.map(({ availability_date, mode }) => [availability_date, mode]));
+  const classifications = dates.map((date) => [date, modes.get(date) ?? "new"] as const);
+  const arrivals = [...draft.schedule.arrivalMinutes].sort((first, second) => first - second);
+  const schedule = {
+    startMinute: draft.schedule.startMinute,
+    endMinute: draft.schedule.endMinute,
+    sessionDurationMinutes: draft.schedule.sessionDurationMinutes,
+    arrivalMinutes: arrivals,
+  };
+  const createdDates: string[] = [];
+  for (const [date, classification] of classifications) {
+    if (classification !== "new") continue;
+    try {
+      normalizeOfferedArrivalSchedule({ ...schedule, date });
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      throw new SeasonalValidationError(`${date}: ${error.message}`);
+    }
+    createdDates.push(date);
+  }
+
+  const preview = {
+    newCount: createdDates.length,
+    configuredCount: rows.filter(({ mode }) => mode === "available").length,
+    blockedCount: rows.filter(({ mode }) => mode === "unavailable").length,
+    fingerprint: createHash("sha256").update(JSON.stringify({
+      startDate: draft.startDate,
+      endDate: draft.endDate,
+      weekdays: [...new Set(draft.weekdays)].sort(),
+      schedule,
+      classifications,
+    })).digest("hex"),
+  };
+  return { preview, createdDates, schedule };
+}
+
+export async function previewSeasonalAvailability(draft: SeasonalAvailabilityDraft) {
+  const { preview } = await buildSeasonalPreview(getDatabase(), draft, getSeasonalDates(draft));
+  return preview;
+}
+
+export async function saveSeasonalAvailability(
+  draft: SeasonalAvailabilityDraft,
+  fingerprint: string,
+) {
+  const dates = getSeasonalDates(draft);
+  return getDatabase().transaction(async (client) => {
+    await client.query("SET LOCAL lock_timeout = '1s'");
+    await client.query("SET LOCAL statement_timeout = '3s'");
+    // Use the same keys as single-date operations, sorted by key rather than date.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(lock_key)
+       FROM (
+         SELECT DISTINCT hashtextextended(selected_date, 261) AS lock_key
+         FROM unnest($1::text[]) AS dates(selected_date)
+       ) AS keys
+       ORDER BY lock_key`,
+      [dates],
+    );
+    // Recheck the farm-local date after waiting for locks, including at midnight.
+    const { preview, createdDates, schedule } = await buildSeasonalPreview(
+      client, draft, getSeasonalDates(draft),
+    );
+    if (preview.fingerprint !== fingerprint) throw new StaleSeasonalPreviewError();
+    if (createdDates.length === 0) return { createdDates };
+
+    const result = await client.query(
+      `INSERT INTO operator_availability
+         (availability_date, mode, start_minute, duration_minutes, session_duration_minutes, arrival_minutes)
+       SELECT date, 'available', $2, $3, $4, $5::integer[]
+       FROM unnest($1::date[]) AS selected(date)
+       ON CONFLICT (availability_date) DO NOTHING`,
+      [
+        createdDates,
+        schedule.startMinute,
+        schedule.endMinute - schedule.startMinute,
+        schedule.sessionDurationMinutes,
+        schedule.arrivalMinutes,
+      ],
+    );
+    if (result.rowCount !== createdDates.length) throw new StaleSeasonalPreviewError();
+    return { createdDates };
+  });
 }
