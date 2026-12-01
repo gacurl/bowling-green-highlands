@@ -11,6 +11,7 @@ import {
 import {
   createTestDatabase,
   failDatabaseMutations,
+  createUnavailableTestDatabase,
 } from "../../../lib/test-support/postgres-test-database";
 import { POST } from "./route";
 import {
@@ -43,11 +44,12 @@ type SentEmail = {
 const originalCreateTransport = nodemailer.createTransport;
 const TEST_DATE = "2026-06-14";
 
-function createReservationRequest(overrides: Record<string, string> = {}) {
+function createReservationRequest(overrides: Record<string, string> = {}, wantsJson = false) {
   const formData = new URLSearchParams({
     eventType: "farm_stay",
     guestEmail: "guest@example.com",
     guestName: "Guest Name",
+    phone: "555-0100",
     preferredTime: "09:00",
     requestedDate: TEST_DATE,
     requestNotes: "Please call first.",
@@ -58,6 +60,7 @@ function createReservationRequest(overrides: Record<string, string> = {}) {
     body: formData,
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
+      ...(wantsJson ? { Accept: "application/json" } : {}),
     },
     method: "POST",
   });
@@ -371,6 +374,10 @@ test(
         assert.equal(response.status, 303);
         assert.equal(readRedirectPath(response), "/reserve?error=configuration");
         assert.equal(response.headers.get("set-cookie"), null);
+        const jsonResponse = await POST(createReservationRequest({}, true));
+        assert.equal(jsonResponse.status, 503);
+        assert.deepEqual(await jsonResponse.json(), { outcome: "configuration" });
+        assert.equal(jsonResponse.headers.get("set-cookie"), null);
         assert.equal(sentEmails.length, 0);
         assert.deepEqual(await readReservationRequests(), []);
       } finally {
@@ -446,7 +453,7 @@ test(
       const response = await POST(createReservationRequest());
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=arrival");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
       assert.deepEqual(await readReservationRequests(), []);
@@ -466,7 +473,7 @@ test(
       const response = await POST(createReservationRequest());
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=arrival");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
       assert.deepEqual(await readReservationRequests(), []);
@@ -488,7 +495,7 @@ test(
         );
 
         assert.equal(response.status, 303);
-        assert.equal(readRedirectPath(response), "/reserve?error=validation");
+        assert.equal(readRedirectPath(response), "/reserve?error=arrival");
         assert.equal(response.headers.get("set-cookie"), null);
         assert.equal(sentEmails.length, 0);
         assert.deepEqual(await readReservationRequests(), []);
@@ -513,7 +520,7 @@ test(
       );
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=validation&fields=preferredTime");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
       assert.deepEqual(await readReservationRequests(), []);
@@ -543,7 +550,7 @@ test(
       );
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=arrival");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
       assert.deepEqual(await readReservationRequests(), []);
@@ -575,7 +582,7 @@ test(
       const staleSubmitResponse = await POST(createReservationRequest());
 
       assert.equal(staleSubmitResponse.status, 303);
-      assert.equal(readRedirectPath(staleSubmitResponse), "/reserve?error=validation");
+      assert.equal(readRedirectPath(staleSubmitResponse), "/reserve?error=arrival");
       assert.equal(staleSubmitResponse.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
       assert.equal((await readReservationRequests()).length, 1);
@@ -600,7 +607,10 @@ test(
         const response = await POST(createReservationRequest(overrides));
 
         assert.equal(response.status, 303);
-        assert.equal(readRedirectPath(response), "/reserve?error=validation");
+        assert.equal(
+          readRedirectPath(response),
+          `/reserve?error=validation&fields=${"requestedDate" in overrides ? "requestedDate" : "preferredTime"}`,
+        );
         assert.equal(response.headers.get("set-cookie"), null);
         assert.equal(sentEmails.length, 0);
         assert.deepEqual(await readReservationRequests(), []);
@@ -662,7 +672,7 @@ test(
       );
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=validation&fields=eventType");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
     }),
@@ -681,7 +691,7 @@ test(
       const response = await POST(createReservationRequest({ guestEmail: "bad" }));
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=validation&fields=guestEmail");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
     }),
@@ -700,7 +710,7 @@ test(
       const response = await POST(createReservationRequest({ guestName: "" }));
 
       assert.equal(response.status, 303);
-      assert.equal(readRedirectPath(response), "/reserve?error=validation");
+      assert.equal(readRedirectPath(response), "/reserve?error=validation&fields=guestName");
       assert.equal(response.headers.get("set-cookie"), null);
       assert.equal(sentEmails.length, 0);
     }),
@@ -890,3 +900,126 @@ for (const change of ["duration", "acceptance"] as const) {
     }),
   );
 }
+
+test("JSON reports simultaneous field errors before availability checks or side effects", withEnvironment(async () => {
+  setDatabaseForTests(createUnavailableTestDatabase());
+  const sentEmails: SentEmail[] = [];
+  mockEmailTransport(sentEmails);
+  const marker = "private-form-value";
+  const invalid = {
+    guestName: " ", guestEmail: marker, phone: " ", eventType: marker,
+    requestedDate: "2026-02-30", preferredTime: "09:10", requestNotes: marker,
+  };
+  try {
+    const response = await POST(createReservationRequest(invalid, true));
+    assert.equal(response.status, 400);
+    const body = await response.text();
+    assert.doesNotMatch(body, new RegExp(marker));
+    assert.deepEqual(JSON.parse(body), {
+      outcome: "validation",
+      fieldErrors: {
+        guestName: "Enter your name.",
+        guestEmail: "Enter a valid email address, such as name@example.com.",
+        phone: "Enter your phone number.",
+        eventType: "Choose an event type from the list.",
+        requestedDate: "Choose a valid date.",
+        preferredTime: "Enter a start time in 15-minute increments.",
+      },
+    });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("location"), null);
+    assert.equal(response.headers.get("set-cookie"), null);
+
+    const fallback = await POST(createReservationRequest(invalid));
+    assert.equal(fallback.status, 303);
+    const location = new URL(fallback.headers.get("location")!);
+    assert.equal(location.pathname, "/reserve");
+    assert.equal(location.searchParams.get("error"), "validation");
+    assert.equal(location.searchParams.get("fields"), "guestName,guestEmail,phone,eventType,requestedDate,preferredTime");
+    assert.doesNotMatch(location.toString(), new RegExp(marker));
+    assert.equal(fallback.headers.get("set-cookie"), null);
+    assert.deepEqual(sentEmails, []);
+  } finally {
+    setDatabaseForTests(null);
+  }
+}));
+
+test("malformed request bodies return a safe JSON validation outcome", async () => {
+  const response = await POST(new Request("http://localhost/reserve/submit", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: '{"guestName":"private-form-value"}',
+  }));
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { outcome: "validation" });
+  assert.equal(response.headers.get("set-cookie"), null);
+});
+
+test("JSON distinguishes failed availability reads from unavailable selections", withAvailabilityStore(async (database) => {
+  const unavailable = await POST(createReservationRequest({}, true));
+  assert.equal(unavailable.status, 409);
+  assert.deepEqual(await unavailable.json(), { outcome: "arrival" });
+  assert.equal(unavailable.headers.get("set-cookie"), null);
+
+  setDatabaseForTests(createUnavailableTestDatabase());
+  try {
+    const failure = await POST(createReservationRequest({}, true));
+    assert.equal(failure.status, 500);
+    assert.deepEqual(await failure.json(), { outcome: "persistence" });
+    assert.equal(failure.headers.get("set-cookie"), null);
+  } finally {
+    setDatabaseForTests(database);
+  }
+  assert.deepEqual(await readReservationRequests(database), []);
+}));
+
+test("JSON success keeps the confirmation cookie and phone is presence-only", withAvailabilityStore(
+  withEnvironment(async () => {
+    await setOperatorDateAvailability(TEST_DATE, "available");
+    const sentEmails: SentEmail[] = [];
+    mockEmailTransport(sentEmails);
+    const phone = "extension reception";
+    const response = await POST(createReservationRequest({ phone, eventType: "Farm Stay" }, true));
+
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), { outcome: "success", location: "/confirmation" });
+    const cookie = response.headers.get("set-cookie")!;
+    assert.match(cookie, /HttpOnly/);
+    assert.match(cookie, /Path=\/confirmation/);
+    const value = /bgh_confirmation_request=([^;]+)/.exec(cookie)?.[1];
+    const confirmation = readConfirmationStateCookieValue(value, process.env.CONFIRMATION_COOKIE_SECRET);
+    assert.equal(confirmation?.eventType, "farm_stay");
+    assert.doesNotMatch(JSON.stringify(confirmation), new RegExp(phone));
+    assert.doesNotMatch(sentEmails[0].text, new RegExp(phone));
+    assert.equal((await readReservationRequests())[0].status, "pending");
+  }),
+));
+
+test("JSON email failure reports a saved request and returns no cookie", withAvailabilityStore(
+  withEnvironment(async () => {
+    await setOperatorDateAvailability(TEST_DATE, "available");
+    mockFailingEmailTransport(new Error("private SMTP diagnostic"));
+    const response = await POST(createReservationRequest({}, true));
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), { outcome: "delivery" });
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal((await readReservationRequests())[0].status, "pending");
+  }),
+));
+
+test("explicit mode reports missing arrival as a field error and stale arrival as availability", withOfferedFlow(async () => {
+  const invalid = await POST(createReservationRequest({ arrival: "" }, true));
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), {
+    outcome: "validation", fieldErrors: { arrival: "Choose an arrival time for your selected date." },
+  });
+
+  await setOperatorDateOfferedArrivals(offeredSchedule);
+  const [{ arrivals }] = await publicOptions();
+  await setOperatorDateAvailability(TEST_DATE, "unavailable");
+  const stale = await POST(createReservationRequest({ arrival: arrivals[0].value }, true));
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await stale.json(), { outcome: "arrival" });
+  assert.equal(stale.headers.get("set-cookie"), null);
+  assert.deepEqual(await readReservationRequests(), []);
+}));

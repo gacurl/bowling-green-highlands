@@ -1,4 +1,15 @@
+export const RESERVATION_FIELD_MESSAGES = {
+  guestName: "Enter your name.",
+  guestEmail: "Enter a valid email address, such as name@example.com.",
+  phone: "Enter your phone number.",
+  eventType: "Choose an event type from the list.",
+  requestedDate: "Choose a valid date.",
+  arrival: "Choose an arrival time for your selected date.",
+  preferredTime: "Enter a start time in 15-minute increments.",
+} as const;
+
 export type ReserveErrorCode =
+  | "arrival"
   | "configuration"
   | "delivery"
   | "persistence"
@@ -13,6 +24,11 @@ export function getReserveErrorMessage(
   error: string | undefined,
 ): OperationalMessage | null {
   switch (error) {
+    case "arrival":
+      return {
+        title: "That arrival is no longer available.",
+        body: "Choose a date and time from the current availability.",
+      };
     case "configuration":
       return {
         title: "The request could not be sent.",

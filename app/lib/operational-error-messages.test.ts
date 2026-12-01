@@ -12,6 +12,10 @@ import {
 } from "./operational-error-messages";
 
 test("returns clear reservation failure messages without technical details", () => {
+  assert.deepEqual(getReserveErrorMessage("arrival"), {
+    title: "That arrival is no longer available.",
+    body: "Choose a date and time from the current availability.",
+  });
   assert.deepEqual(getReserveErrorMessage("validation"), {
     title: "The request could not be sent.",
     body: "Check your name, email, and selected time, then try again.",
