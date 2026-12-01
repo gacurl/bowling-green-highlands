@@ -29,7 +29,7 @@ function withoutAcceptedOverlapPrecheck(
           query: <Row>(text: string, values?: unknown[]) => {
             if (
               text.includes("SELECT 1") &&
-              text.includes("session_start_minute < $4")
+              text.includes("session_start_minute < $3")
             ) {
               return Promise.resolve({
                 rowCount: 0,

@@ -3,6 +3,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  ArrivalScheduleEditor,
   AVAILABILITY_DURATION_OPTIONS,
   buildCalendarWeeks,
   formatClockTime,
@@ -14,6 +15,7 @@ import {
   MonthCalendar,
   parseStartTimeValue,
   saveSelectedDateAvailability,
+  toScheduleMinute,
   type AvailabilityUpdate,
   updateSelectedDates,
 } from "./month-calendar";
@@ -315,4 +317,147 @@ test("stops after an uncertain partial save and retries only unresolved dates", 
     confirmedDates: ["2026-11-02", "2026-11-03"],
     unresolvedDates: [],
   });
+});
+
+test("shows three primary schedule controls and previews default arrivals", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+  }));
+  const primary = markup.split("<details")[0];
+  assert.match(primary, /Start Time/);
+  assert.match(primary, /End Time/);
+  assert.match(primary, /Session Duration/);
+  assert.match(primary, /20 minutes/);
+  assert.match(primary, /30 minutes/);
+  assert.match(primary, /Custom/);
+  assert.match(markup, /<details[^>]*><summary[^>]*>Arrival options/);
+  assert.match(markup, /9:00 AM, 9:30 AM, 10:00 AM, 10:30 AM/);
+  assert.match(markup, /Save arrival schedule/);
+});
+
+test("reopens exact saved arrival times and handles midnight and custom duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute: 1320, durationMinutes: 120,
+      sessionDurationMinutes: 21, arrivalMinutes: [1327, 1419],
+    },
+  }));
+  assert.equal(selectedScheduleValue(markup, "End Time hour"), "12");
+  assert.equal(selectedScheduleValue(markup, "End Time minute"), "0");
+  assert.equal(selectedScheduleValue(markup, "End Time period"), "AM");
+  assert.match(markup, /Midnight at end of day/);
+  assert.match(markup, /value="21"/);
+  assert.match(markup, /22:07, 23:39/);
+  assert.match(markup, /10:07 PM, 11:39 PM/);
+});
+
+function getScheduleTimeChoices(markup: string, field: string) {
+  const select = markup.match(new RegExp(`<select aria-label="${field}"[^>]*>([\\s\\S]*?)</select>`));
+  assert.ok(select, `Expected a dropdown for ${field}`);
+  return Array.from(
+    select[1].matchAll(/<option value="([^"]+)"( selected="")?>([^<]+)<\/option>/g),
+    ([, value, selected, label]) => ({ value, selected: Boolean(selected), label }),
+  );
+}
+
+function selectedScheduleValue(markup: string, field: string) {
+  return getScheduleTimeChoices(markup, field).find(({ selected }) => selected)?.value;
+}
+
+test("shows labeled hour, quarter-hour minute, and AM/PM selectors for both boundaries", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+  }));
+  assert.doesNotMatch(markup, /type="time"/);
+  for (const [boundary, hour] of [["Start Time", "9"], ["End Time", "11"]]) {
+    const labels = (part: string) =>
+      getScheduleTimeChoices(markup, `${boundary} ${part}`).map(({ label }) => label);
+    assert.deepEqual(labels("hour"), Array.from({ length: 12 }, (_, index) => String(index + 1)));
+    assert.deepEqual(labels("minute"), ["00", "15", "30", "45"]);
+    assert.deepEqual(labels("period"), ["AM", "PM"]);
+    assert.equal(selectedScheduleValue(markup, `${boundary} hour`), hour);
+    assert.equal(selectedScheduleValue(markup, `${boundary} minute`), "0");
+    assert.equal(selectedScheduleValue(markup, `${boundary} period`), "AM");
+  }
+});
+
+test("converts noon, midnight and off-grid clock components to the correct boundaries", () => {
+  assert.equal(toScheduleMinute(12, 0, "AM", "Start Time"), 0);
+  assert.equal(toScheduleMinute(12, 0, "AM", "End Time"), 1440);
+  assert.equal(toScheduleMinute(12, 15, "AM", "End Time"), 15);
+  assert.equal(toScheduleMinute(12, 0, "PM", "Start Time"), 720);
+  assert.equal(toScheduleMinute(12, 0, "PM", "End Time"), 720);
+  assert.equal(toScheduleMinute(11, 45, "PM", "End Time"), 1425);
+  assert.equal(toScheduleMinute(9, 7, "AM", "Start Time"), 547);
+  assert.equal(toScheduleMinute(10, 48, "AM", "End Time"), 648);
+});
+
+test("reopening preserves off-grid boundaries, manual arrivals, and custom duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute: 547, durationMinutes: 101,
+      sessionDurationMinutes: 21, arrivalMinutes: [547, 627],
+    },
+  }));
+  for (const [boundary, hour, minute, label] of [
+    ["Start Time", "9", "7", "07"], ["End Time", "10", "48", "48"],
+  ]) {
+    const offGrid = getScheduleTimeChoices(markup, `${boundary} minute`)
+      .filter((option) => Number(option.value) % 15 !== 0);
+    assert.deepEqual(offGrid, [{ value: minute, label, selected: true }]);
+    assert.equal(selectedScheduleValue(markup, `${boundary} hour`), hour);
+    assert.equal(selectedScheduleValue(markup, `${boundary} period`), "AM");
+  }
+  assert.match(markup, /value="21"/);
+  assert.match(markup, /09:07, 10:27/);
+  assert.match(markup, /9:07 AM, 10:27 AM/);
+  assert.doesNotMatch(markup, /<button type="submit" disabled/);
+});
+
+test("generates a session ending at midnight and rejects a window too short for a session", () => {
+  const render = (startMinute: number) => renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", isSaving: false, onSave() {},
+    availability: {
+      mode: "available", startMinute, durationMinutes: 1440 - startMinute,
+      sessionDurationMinutes: 30,
+    },
+  }));
+  const valid = render(1410);
+  assert.match(valid, /Offered arrivals \(Eastern Time\) 11:30 PM/);
+  assert.doesNotMatch(valid, /<button type="submit" disabled/);
+
+  const invalid = render(1425);
+  assert.match(invalid, /The operating window must fit at least one session/);
+  assert.match(invalid, /<button type="submit" disabled/);
+});
+
+test("explicit mode flags legacy rows and hides bulk selection controls", () => {
+  const markup = renderToStaticMarkup(createElement(MonthCalendar, {
+    explicitMode: true,
+    initialAvailability: {
+      "2026-11-03": { mode: "available", startMinute: 547, durationMinutes: 120 },
+      "2026-11-04": { mode: "available", startMinute: 540, durationMinutes: 120,
+        sessionDurationMinutes: 30, arrivalMinutes: [540] },
+    },
+    todayIso: "2026-11-03",
+  }));
+  assert.match(markup, /aria-label="2026-11-03, Needs arrival schedule, today"/);
+  assert.match(markup, /aria-label="2026-11-04, Schedule saved"/);
+  assert.doesNotMatch(markup, /Select month|Select week/);
+});
+
+test("legacy conversion prefills exact bounds and requires an owner-selected duration", () => {
+  const markup = renderToStaticMarkup(createElement(ArrivalScheduleEditor, {
+    date: "2026-11-04", convertingLegacy: true, isSaving: false, onSave() {},
+    availability: { mode: "available", startMinute: 547, durationMinutes: 120 },
+  }));
+  assert.equal(selectedScheduleValue(markup, "Start Time hour"), "9");
+  assert.equal(selectedScheduleValue(markup, "Start Time minute"), "7");
+  assert.equal(selectedScheduleValue(markup, "End Time hour"), "11");
+  assert.equal(selectedScheduleValue(markup, "End Time minute"), "7");
+  assert.match(markup, /<option value="" disabled="" selected="">Choose a duration/);
+  assert.match(markup, /Choose a Session Duration to preview the arrivals/);
+  assert.match(markup, /<button type="submit" disabled[^>]*>Save arrivals and replace public hours/);
 });

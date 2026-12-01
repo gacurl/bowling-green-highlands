@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { isPublicArrivalSelectionEnabled } from "../../lib/arrival-cutover";
 import type { OperatorAvailability } from "../../lib/operator-availability";
 import { readOperatorAvailability } from "../../lib/operator-availability";
 import { readReservationRequests } from "../lib/reservation-requests";
@@ -222,6 +223,7 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
       {initialAvailability ? (
         <div className="mt-6">
           <MonthCalendar
+            explicitMode={isPublicArrivalSelectionEnabled()}
             initialAvailability={initialAvailability}
             todayIso={todayIso}
           />

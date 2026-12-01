@@ -12,6 +12,7 @@ import {
   readOperatorAvailability,
   setOperatorDateAvailability,
   setOperatorDateAvailabilityWindow,
+  setOperatorDateOfferedArrivals,
   toOperatorAvailability,
 } from "./operator-availability";
 
@@ -215,4 +216,73 @@ test("database transaction rollback preserves availability", async () => {
     isDateAvailable(await readOperatorAvailability(database), "2026-06-14"),
     true,
   );
+});
+
+
+test("stores explicit offers separately while preserving neighboring legacy windows", async () => {
+  const database = await createTestDatabase();
+  const date = "2026-06-14";
+  const legacyDate = "2026-06-15";
+  await setOperatorDateAvailability(legacyDate, "available", database);
+
+  const schedule = {
+    date,
+    startMinute: 540,
+    endMinute: 1041,
+    sessionDurationMinutes: 21,
+    arrivalMinutes: [1020, 540, 561],
+  };
+  const saved = await setOperatorDateOfferedArrivals(schedule, database);
+  assert.deepEqual(saved[date], {
+    mode: "available",
+    startMinute: 540,
+    durationMinutes: 501,
+    sessionDurationMinutes: 21,
+    arrivalMinutes: [540, 561, 1020],
+  });
+  assert.equal(getOperatorDateAvailabilityWindow(saved, date), null);
+  assert.deepEqual(saved[legacyDate], {
+    mode: "available", startMinute: 540, durationMinutes: 120,
+  });
+
+  await assert.rejects(
+    setOperatorDateOfferedArrivals({ ...schedule, arrivalMinutes: [540, 560] }, database),
+    /overlap/,
+  );
+  await assert.rejects(
+    setOperatorDateAvailabilityWindow(date, 600, 120, database),
+    /arrival schedule editor/,
+  );
+  assert.deepEqual(await readOperatorAvailability(database), saved);
+
+  const blocked = await setOperatorDateAvailability(date, "unavailable", database);
+  assert.deepEqual(blocked[date], { mode: "unavailable" });
+  assert.deepEqual(blocked[legacyDate], saved[legacyDate]);
+});
+
+test("concurrent same-date saves persist one complete explicit schedule", async () => {
+  const database = await createTestDatabase();
+  const date = "2026-06-14";
+  const first = {
+    date, startMinute: 600, endMinute: 660, sessionDurationMinutes: 30,
+    arrivalMinutes: [600, 630],
+  };
+  const second = {
+    date, startMinute: 700, endMinute: 745, sessionDurationMinutes: 21,
+    arrivalMinutes: [701, 723],
+  };
+  const writes = await Promise.all([
+    setOperatorDateOfferedArrivals(first, database),
+    setOperatorDateOfferedArrivals(second, database),
+  ]);
+  assert.deepEqual(writes.map((write) => write[date].arrivalMinutes), [
+    first.arrivalMinutes, second.arrivalMinutes,
+  ]);
+  const final = (await readOperatorAvailability(database))[date];
+  assert.ok(writes.some((write) =>
+    write[date].startMinute === final.startMinute &&
+    write[date].durationMinutes === final.durationMinutes &&
+    write[date].sessionDurationMinutes === final.sessionDurationMinutes &&
+    write[date].arrivalMinutes?.join() === final.arrivalMinutes?.join()
+  ));
 });

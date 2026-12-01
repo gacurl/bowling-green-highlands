@@ -13,6 +13,7 @@ import {
   readReservationRequests,
   updateReservationRequestStatus,
 } from "../../../../lib/reservation-requests";
+import { setOperatorDateOfferedArrivals } from "../../../../../lib/operator-availability";
 import { POST } from "./route";
 
 const REQUEST_ORIGIN = "http://localhost";
@@ -412,5 +413,109 @@ test("persistence exception redirects with 303 to action failed", async () => {
       response,
       `/admin/requests/${requestId}?error=action_failed`,
     );
+  });
+});
+
+const offered = {
+  date: "2026-06-16",
+  startMinute: 540,
+  endMinute: 660,
+  sessionDurationMinutes: 30,
+  arrivalMinutes: [540, 570, 600, 630],
+};
+
+function useArrivalCutover(t: { after: (cleanup: () => void) => void }) {
+  const previous = process.env.BGH_TEST_PUBLIC_ARRIVALS;
+  process.env.BGH_TEST_PUBLIC_ARRIVALS = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.BGH_TEST_PUBLIC_ARRIVALS;
+    else process.env.BGH_TEST_PUBLIC_ARRIVALS = previous;
+  });
+}
+
+test("changed duration requires restoring the original offer and preserves the snapshot", async (t) => {
+  const database = await createTestDatabase();
+  useArrivalCutover(t);
+  await withTestDatabase(database, async () => {
+    const request = await createPendingRequest(database, `${offered.date} 09:00 to 09:30`);
+    const before = await readReservationRequests(database);
+    const path = `/admin/requests/${request.id}`;
+    await setOperatorDateOfferedArrivals({ ...offered, sessionDurationMinutes: 20 });
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted"), createRouteProps(request.id)),
+      `${path}?error=offer_changed`);
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted", "20"), createRouteProps(request.id)),
+      `${path}?error=invalid_session_duration`);
+    assert.deepEqual(await readReservationRequests(database), before);
+
+    await setOperatorDateOfferedArrivals(offered);
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted"), createRouteProps(request.id)), path);
+    await setOperatorDateOfferedArrivals({ ...offered, arrivalMinutes: [570] });
+    const [accepted] = await readReservationRequests(database);
+    assert.equal(accepted.status, "accepted");
+    assert.equal(accepted.requestedDates, request.requestedDates);
+    assert.equal(accepted.sessionDurationMinutes, 30);
+    assert.equal(accepted.paymentStatus, "unpaid");
+  });
+});
+
+test("legacy start-only requests require explicit duration and can independently decline", async (t) => {
+  const database = await createTestDatabase();
+  useArrivalCutover(t);
+  await withTestDatabase(database, async () => {
+    await setOperatorDateOfferedArrivals(offered);
+    const request = await createPendingRequest(database, `${offered.date} 09:00`);
+    const path = `/admin/requests/${request.id}`;
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted"), createRouteProps(request.id)),
+      `${path}?error=session_duration_required`);
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted", "20"), createRouteProps(request.id)),
+      `${path}?error=offer_changed`);
+    assert.equal((await readReservationRequests(database))[0].sessionDurationMinutes, undefined);
+    assertSeeOther(await POST(createStatusRequest(request.id, "accepted", "30"), createRouteProps(request.id)), path);
+
+    const other = await createPendingRequest(database, `${offered.date} 09:00`);
+    const otherPath = `/admin/requests/${other.id}`;
+    assertSeeOther(await POST(createStatusRequest(other.id, "accepted", "30"), createRouteProps(other.id)),
+      `${otherPath}?error=slot_conflict`);
+    await setOperatorDateOfferedArrivals({ ...offered, arrivalMinutes: [570] });
+    assertSeeOther(await POST(createStatusRequest(other.id, "declined", "invalid"), createRouteProps(other.id)), otherPath);
+    const declined = (await readReservationRequests(database)).find(({ id }) => id === other.id);
+    assert.equal(declined?.status, "declined");
+    assert.equal(declined?.sessionDurationMinutes, undefined);
+  });
+});
+
+test("acceptance waits for a concurrent schedule write before checking the original offer", async (t) => {
+  const database = await createTestDatabase();
+  useArrivalCutover(t);
+  await setOperatorDateOfferedArrivals(offered, database);
+  const request = await createPendingRequest(database, `${offered.date} 09:00 to 09:30`);
+  const before = await readReservationRequests(database);
+  let lockAttempted!: () => void;
+  const atDateLock = new Promise<void>((resolve) => { lockAttempted = resolve; });
+  const observed: DatabaseAccess = {
+    query: database.query.bind(database),
+    transaction: (operation) => database.transaction((client) => operation({
+      query(text, values) {
+        if (text.includes("pg_advisory_xact_lock")) lockAttempted();
+        return client.query(text, values);
+      },
+    })),
+  };
+  await withTestDatabase(observed, async () => {
+    let acceptance!: Promise<Response>;
+    await database.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 261))", [offered.date]);
+      acceptance = POST(createStatusRequest(request.id, "accepted"), createRouteProps(request.id));
+      await Promise.race([
+        atDateLock,
+        acceptance.then(() => { throw new Error("Acceptance bypassed the date lock"); }),
+      ]);
+      await setOperatorDateOfferedArrivals({ ...offered, arrivalMinutes: [570, 600] }, {
+        query: client.query,
+        transaction: (operation) => operation(client),
+      });
+    });
+    assertSeeOther(await acceptance, `/admin/requests/${request.id}?error=offer_changed`);
+    assert.deepEqual(await readReservationRequests(database), before);
   });
 });

@@ -71,15 +71,59 @@ The UI and backend must never infer hidden availability from unrelated actions.
 
 ## Date-level simplicity is intentional
 
-The MVP uses one operator-controlled availability record per date. An available
-date has one explicit time window used to validate preferred-time requests.
+The MVP uses one operator-controlled availability record per date. The current
+reservation flow validates preferred times against legacy operating windows.
+Those windows do not imply specific arrivals or a visit duration.
 
-A time window does not generate bookable slots, reserve capacity, confirm a
-reservation, or automatically reduce availability.
+The explicit arrival model stores an operating window, one session duration,
+and the arrival times the owner chooses to offer. Owners can enter times
+individually or generate a list from their window. Generated arrivals are
+spaced by the session duration by default, and owners can choose a longer
+interval. Every session must fit within the window without overlapping
+another offered session.
+
+The public flow will use explicit offers after the integrated cutover.
+Owners must configure dates they intend to offer. Blocked dates and dates
+without configured offers will be unavailable in that flow. Offered arrivals
+allow guests to submit requests. A request does not reserve capacity or confirm
+a reservation. Accepted session intervals determine which offers conflict.
+
+### Production cutover
+
+The server enables explicit scheduling in Vercel Production only when
+`VERCEL_ENV=production` and `BGH_PRODUCTION_PUBLIC_ARRIVALS=1`. A missing or
+invalid flag leaves Production on the legacy path. Preview and isolated tests
+use their own flags. The public form, submission, Admin availability writes,
+and Admin acceptance share the same gate.
+
+1. **Reconcile future availability.** Verify migration `0007` on the intended
+   Production database and inventory available legacy windows from the current
+   farm-local date onward. Record the original availability rows. For each
+   legacy date, have the owner approve exact arrivals and a session duration
+   or explicitly block the date. Preserve existing explicit schedules and
+   reservation records. Operating-window length supplies no visit duration.
+2. **Pause writes before conversion.** Pause public submissions, Admin
+   availability writes, and Admin acceptance, including writes from older
+   deployments that can reach the same database. If that pause cannot be
+   verified, stop the cutover. Apply only the approved choices using shared
+   schedule validation and date-scoped persistence. Verify zero unresolved
+   future legacy windows and review dates with no arrival left after accepted
+   overlaps are removed.
+3. **Activate and verify.** With separate authorization, set the exact flag
+   on the intended Production deployment while writes remain paused.
+   Verify guest arrival choices, the rejection of legacy Admin publish
+   payloads, and the treatment of changed pending requests before reopening
+   writes. To accept a changed offer, restore the requested arrival and
+   duration or decline and ask the guest to submit a new request.
+4. **Roll back with writes paused.** Before the activated flow admits writes,
+   reverse only the reconciliation changes using the recorded availability
+   rows if returning to legacy mode. After the flow admits writes, preserve
+   explicit schedules, reservation snapshots, and payment state. Prefer a
+   verified build that supports explicit mode. Disabling the flag alone
+   would hide converted schedules and restore legacy acceptance rules.
 
 The system intentionally avoids:
 
-- automatic slot-generation workflows
 - recurring scheduling
 - drag-and-drop calendars
 - advanced scheduling rules

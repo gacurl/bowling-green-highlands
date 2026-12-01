@@ -4,6 +4,8 @@ import {
   type DatabaseAccess,
   type DatabaseQueryable,
 } from "../../lib/server/database";
+import { isPublicArrivalSelectionEnabled } from "../../lib/arrival-cutover";
+import { readOperatorDateAvailability } from "../../lib/operator-availability";
 import { deriveReservationSessionInterval } from "../../lib/requested-slot";
 import type { EventTypeValue } from "./event-type";
 
@@ -18,6 +20,7 @@ export type ReservationRequestStatusUpdateResult =
   | "session_duration_required"
   | "session_interval_unavailable"
   | "invalid_session_duration"
+  | "offer_changed"
   | "slot_conflict";
 
 export type MarkReservationRequestPaidResult =
@@ -336,7 +339,7 @@ export async function createReservationRequestRecord(
     requestedDates,
     sessionDurationMinutes,
   }: CreateReservationRequestInput,
-  database?: DatabaseAccess,
+  database: DatabaseQueryable = getDatabase(),
 ): Promise<ReservationRequestRecord> {
   const sessionSnapshot = resolveReservationSessionSnapshot(
     requestedDates,
@@ -355,7 +358,7 @@ export async function createReservationRequestRecord(
     status: "pending",
   };
 
-  await getDatabase(database).query(
+  await database.query(
     `
       INSERT INTO reservation_requests (
         id,
@@ -392,6 +395,63 @@ export async function createReservationRequestRecord(
   return requestRecord;
 }
 
+type AcceptanceAvailability = "offer_changed" | "slot_conflict" | "available";
+
+async function getAcceptanceAvailability(
+  client: DatabaseQueryable,
+  date: string,
+  start: number,
+  duration: number | undefined,
+): Promise<AcceptanceAvailability> {
+  if (isPublicArrivalSelectionEnabled()) {
+    const day = await readOperatorDateAvailability(date, client);
+    if (
+      day.mode !== "available" ||
+      !day.arrivalMinutes?.includes(start) ||
+      day.sessionDurationMinutes === undefined ||
+      (duration !== undefined && duration !== day.sessionDurationMinutes)
+    ) {
+      return "offer_changed";
+    }
+    // For a legacy request with no captured duration, preview conflicts against
+    // the current offer. Acceptance still requires the owner to supply it.
+    duration ??= day.sessionDurationMinutes;
+  }
+
+  if (duration === undefined) return "available";
+
+  const conflict = await client.query(
+    `SELECT 1
+     FROM reservation_requests
+     WHERE status = 'accepted'
+       AND session_date = $1
+       AND session_start_minute < $3
+       AND $2 < session_start_minute + session_duration_minutes
+     LIMIT 1`,
+    [date, start, start + duration],
+  );
+
+  return conflict.rows.length > 0 ? "slot_conflict" : "available";
+}
+
+export async function getPendingRequestAcceptanceAvailability(
+  request: ReservationRequestRecord,
+) {
+  if (
+    !isPublicArrivalSelectionEnabled() ||
+    request.status !== "pending" ||
+    request.sessionDate === undefined ||
+    request.sessionStartMinute === undefined
+  ) {
+    return "available";
+  }
+
+  return getAcceptanceAvailability(
+    getDatabase(), request.sessionDate, request.sessionStartMinute,
+    request.sessionDurationMinutes,
+  );
+}
+
 export async function updateReservationRequestStatus(
   requestId: string,
   status: ReservationRequestStatusUpdate,
@@ -400,6 +460,21 @@ export async function updateReservationRequestStatus(
 ): Promise<ReservationRequestStatusUpdateResult> {
   try {
     return await getDatabase(database).transaction(async (client) => {
+      let lockedDate: string | null | undefined;
+      if (status === "accepted") {
+        const dateResult = await client.query<{ session_date: string | null }>(
+          "SELECT session_date::text FROM reservation_requests WHERE id = $1",
+          [requestId],
+        );
+        lockedDate = dateResult.rows[0]?.session_date;
+        if (lockedDate) {
+          await client.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 261))",
+            [lockedDate],
+          );
+        }
+      }
+
       const requestResult = await client.query<{
         session_date: string | null;
         session_duration_minutes: number | null;
@@ -433,6 +508,7 @@ export async function updateReservationRequestStatus(
 
         if (
           request.session_date === null ||
+          request.session_date !== lockedDate ||
           request.session_start_minute === null
         ) {
           return "session_interval_unavailable";
@@ -464,35 +540,10 @@ export async function updateReservationRequestStatus(
           return "session_duration_required";
         }
 
-        const sessionEndMinute =
-          request.session_start_minute + sessionDuration;
-
-        await client.query(
-          "SELECT pg_advisory_xact_lock(hashtextextended($1, 261))",
-          [request.session_date],
+        const availability = await getAcceptanceAvailability(
+          client, request.session_date, request.session_start_minute, sessionDuration,
         );
-        const conflict = await client.query(
-          `
-            SELECT 1
-            FROM reservation_requests
-            WHERE id <> $1
-              AND status = 'accepted'
-              AND session_date = $2
-              AND session_start_minute < $4
-              AND $3 < session_start_minute + session_duration_minutes
-            LIMIT 1
-          `,
-          [
-            requestId,
-            request.session_date,
-            request.session_start_minute,
-            sessionEndMinute,
-          ],
-        );
-
-        if (conflict.rows.length > 0) {
-          return "slot_conflict";
-        }
+        if (availability !== "available") return availability;
 
         await client.query(
           `

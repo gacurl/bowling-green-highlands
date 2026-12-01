@@ -1,4 +1,9 @@
 import {
+  isOperatorAvailabilityDate,
+  normalizeOfferedArrivalSchedule,
+  type OfferedArrivalSchedule,
+} from "./offered-arrivals";
+import {
   getDatabase,
   type DatabaseAccess,
   type DatabaseQueryable,
@@ -7,7 +12,9 @@ import {
 export type OperatorAvailabilityMode = "available" | "unavailable";
 
 export type OperatorDayAvailability = {
+  arrivalMinutes?: readonly number[];
   durationMinutes?: number;
+  sessionDurationMinutes?: number;
   mode: OperatorAvailabilityMode;
   startMinute?: number;
 };
@@ -16,6 +23,8 @@ export type OperatorAvailability = Record<string, OperatorDayAvailability>;
 
 type AvailabilityRow = {
   availability_date: string;
+  arrival_minutes: number[] | null;
+  session_duration_minutes: number | null;
   duration_minutes: number | null;
   mode: OperatorAvailabilityMode;
   start_minute: number | null;
@@ -30,22 +39,7 @@ export const DEFAULT_OPERATOR_AVAILABILITY_DURATION_MINUTES = 2 * 60;
 export const MIN_OPERATOR_AVAILABILITY_DURATION_MINUTES = 20;
 export const MAX_OPERATOR_AVAILABILITY_DURATION_MINUTES = 8 * 60;
 
-const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-
-export function isOperatorAvailabilityDate(value: string) {
-  if (!DATE_PATTERN.test(value)) {
-    return false;
-  }
-
-  const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-
-  return (
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day
-  );
-}
+export { isOperatorAvailabilityDate } from "./offered-arrivals";
 
 function isOperatorAvailabilityMode(
   value: unknown,
@@ -157,19 +151,21 @@ export function getOperatorDateAvailabilityWindow(
   availability: OperatorAvailability,
   date: string,
 ) {
-  const dayAvailability = normalizeDayAvailability(
-    getOperatorDateAvailability(availability, date),
-  );
+  const dayAvailability = getOperatorDateAvailability(availability, date);
+  if (dayAvailability.arrivalMinutes !== undefined) {
+    return null;
+  }
+  const legacyAvailability = normalizeDayAvailability(dayAvailability);
 
-  if (!dayAvailability || dayAvailability.mode !== "available") {
+  if (!legacyAvailability || legacyAvailability.mode !== "available") {
     return null;
   }
 
   return {
-    durationMinutes: dayAvailability.durationMinutes!,
+    durationMinutes: legacyAvailability.durationMinutes!,
     endMinute:
-      dayAvailability.startMinute! + dayAvailability.durationMinutes!,
-    startMinute: dayAvailability.startMinute!,
+      legacyAvailability.startMinute! + legacyAvailability.durationMinutes!,
+    startMinute: legacyAvailability.startMinute!,
   };
 }
 
@@ -187,19 +183,45 @@ export function isDateUnavailable(
   return getOperatorDateAvailability(availability, date).mode === "unavailable";
 }
 
-async function readAvailabilityRows(database: DatabaseQueryable) {
-  const result = await database.query<AvailabilityRow>(`
+async function readAvailabilityRows(
+  database: DatabaseQueryable,
+  date?: string,
+): Promise<OperatorAvailability> {
+  const result = await database.query<AvailabilityRow>(
+    `
     SELECT
       availability_date::text AS availability_date,
+      arrival_minutes,
+      session_duration_minutes,
       duration_minutes,
       mode,
       start_minute
     FROM operator_availability
+    ${date === undefined ? "" : "WHERE availability_date = $1"}
     ORDER BY availability_date ASC
-  `);
+    `,
+    date === undefined ? [] : [date],
+  );
 
   return Object.fromEntries(
     result.rows.map((row) => {
+      if (row.arrival_minutes !== null) {
+        const schedule = normalizeOfferedArrivalSchedule({
+          date: row.availability_date,
+          arrivalMinutes: row.arrival_minutes,
+          startMinute: row.start_minute!,
+          endMinute: row.start_minute! + row.duration_minutes!,
+          sessionDurationMinutes: row.session_duration_minutes!,
+        });
+        return [row.availability_date, {
+          mode: "available",
+          startMinute: schedule.startMinute,
+          durationMinutes: row.duration_minutes!,
+          arrivalMinutes: schedule.arrivalMinutes,
+          sessionDurationMinutes: schedule.sessionDurationMinutes,
+        } satisfies OperatorDayAvailability];
+      }
+
       const dayAvailability = normalizeDayAvailability({
         durationMinutes: row.duration_minutes,
         mode: row.mode,
@@ -221,37 +243,11 @@ export async function readOperatorAvailability(
   return readAvailabilityRows(getDatabase(database));
 }
 
-export async function writeOperatorAvailability(
-  availability: OperatorAvailability,
-  database?: DatabaseAccess,
+export async function readOperatorDateAvailability(
+  date: string,
+  database: DatabaseQueryable = getDatabase(),
 ) {
-  const normalizedAvailability = normalizeAvailabilityRecord(availability);
-
-  await getDatabase(database).transaction(async (client) => {
-    await client.query("DELETE FROM operator_availability");
-
-    for (const [date, dayAvailability] of Object.entries(
-      normalizedAvailability,
-    )) {
-      await client.query(
-        `
-          INSERT INTO operator_availability (
-            availability_date,
-            duration_minutes,
-            mode,
-            start_minute
-          )
-          VALUES ($1, $2, $3, $4)
-        `,
-        [
-          date,
-          dayAvailability.durationMinutes ?? null,
-          dayAvailability.mode,
-          dayAvailability.startMinute ?? null,
-        ],
-      );
-    }
-  });
+  return getOperatorDateAvailability(await readAvailabilityRows(database, date), date);
 }
 
 async function persistOperatorDateAvailability(
@@ -260,28 +256,46 @@ async function persistOperatorDateAvailability(
   database?: DatabaseAccess,
 ) {
   return getDatabase(database).transaction(async (client) => {
+    // Share the date lock used by reservation acceptance.
     await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 261))",
+      [date],
+    );
+    const result = await client.query(
       `
         INSERT INTO operator_availability (
           availability_date,
           duration_minutes,
           mode,
-          start_minute
+          start_minute,
+          arrival_minutes,
+          session_duration_minutes
         )
-        VALUES ($1, $2, $3, $4)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (availability_date) DO UPDATE
         SET duration_minutes = EXCLUDED.duration_minutes,
             mode = EXCLUDED.mode,
             start_minute = EXCLUDED.start_minute,
+            arrival_minutes = EXCLUDED.arrival_minutes,
+            session_duration_minutes = EXCLUDED.session_duration_minutes,
             updated_at = CURRENT_TIMESTAMP
+        WHERE operator_availability.arrival_minutes IS NULL
+           OR EXCLUDED.arrival_minutes IS NOT NULL
+           OR EXCLUDED.mode = 'unavailable'
       `,
       [
         date,
         dayAvailability.durationMinutes ?? null,
         dayAvailability.mode,
         dayAvailability.startMinute ?? null,
+        dayAvailability.arrivalMinutes ?? null,
+        dayAvailability.sessionDurationMinutes ?? null,
       ],
     );
+
+    if (result.rowCount === 0) {
+      throw new Error("Use the arrival schedule editor to update this date.");
+    }
 
     return readAvailabilityRows(client);
   });
@@ -333,6 +347,24 @@ export async function setOperatorDateAvailabilityWindow(
       durationMinutes,
       mode: "available",
       startMinute,
+    },
+    database,
+  );
+}
+
+export async function setOperatorDateOfferedArrivals(
+  schedule: OfferedArrivalSchedule,
+  database?: DatabaseAccess,
+) {
+  const normalized = normalizeOfferedArrivalSchedule(schedule);
+  return persistOperatorDateAvailability(
+    normalized.date,
+    {
+      mode: "available",
+      startMinute: normalized.startMinute,
+      durationMinutes: normalized.endMinute - normalized.startMinute,
+      arrivalMinutes: normalized.arrivalMinutes,
+      sessionDurationMinutes: normalized.sessionDurationMinutes,
     },
     database,
   );

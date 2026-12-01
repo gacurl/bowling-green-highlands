@@ -1,6 +1,11 @@
 "use client";
 
 import { useRef, useState } from "react";
+import {
+  generateArrivalMinutes,
+  normalizeOfferedArrivalSchedule,
+  type OfferedArrivalSchedule,
+} from "../../lib/offered-arrivals";
 import type {
   OperatorAvailability,
   OperatorDayAvailability,
@@ -9,6 +14,7 @@ import type {
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 type MonthCalendarProps = {
+  explicitMode?: boolean;
   initialAvailability: OperatorAvailability;
   todayIso: string;
 };
@@ -23,8 +29,14 @@ export type SelectedDatesAction =
   | { type: "clear" }
   | { type: "toggle"; date: string };
 
+type OfferedArrivalUpdate = Omit<OfferedArrivalSchedule, "date"> & {
+  confirmLegacyConversion?: true;
+  mode: "available";
+};
+
 export type AvailabilityUpdate =
   | { mode: "unavailable" }
+  | OfferedArrivalUpdate
   | {
       durationMinutes: number;
       mode: "available";
@@ -331,7 +343,222 @@ export async function saveSelectedDateAvailability(
   };
 }
 
+const scheduleInputClass =
+  "min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-2 text-[#2B2922]";
+
+const hours = Array.from({ length: 12 }, (_, index) => index + 1);
+const quarterHourMinutes = [0, 15, 30, 45];
+
+export function toScheduleMinute(
+  hour: number,
+  minute: number,
+  period: "AM" | "PM",
+  boundary: "Start Time" | "End Time",
+) {
+  const minuteOfDay = (hour % 12 + (period === "PM" ? 12 : 0)) * 60 + minute;
+  return minuteOfDay === 0 && boundary === "End Time" ? 1440 : minuteOfDay;
+}
+
+function ScheduleTimeSelect({
+  boundary,
+  savedMinute,
+  value,
+  onChange,
+}: {
+  boundary: "Start Time" | "End Time";
+  savedMinute: number;
+  value: number;
+  onChange: (minute: number) => void;
+}) {
+  const hourOfDay = Math.floor(value / 60) % 24;
+  const hour = hourOfDay % 12 || 12;
+  const minute = value % 60;
+  const period = hourOfDay < 12 ? "AM" : "PM";
+  const savedMinuteOfHour = savedMinute % 60;
+  const minutes = quarterHourMinutes.includes(savedMinuteOfHour)
+    ? quarterHourMinutes
+    : [...quarterHourMinutes, savedMinuteOfHour].sort((first, second) => first - second);
+  const selectClass =
+    "min-h-11 rounded-xl border border-[#CFC3AE] bg-white px-2 text-[#2B2922]";
+
+  return (
+    <fieldset className="min-w-0 space-y-1 text-sm font-medium">
+      <legend>{boundary}</legend>
+      <div className="flex flex-wrap gap-2">
+        <select
+          aria-label={`${boundary} hour`}
+          aria-describedby="arrival-preview"
+          value={hour}
+          onChange={(event) => onChange(toScheduleMinute(Number(event.target.value), minute, period, boundary))}
+          className={selectClass}
+        >
+          {hours.map((option) => <option key={option} value={option}>{option}</option>)}
+        </select>
+        <select
+          aria-label={`${boundary} minute`}
+          aria-describedby="arrival-preview"
+          value={minute}
+          onChange={(event) => onChange(toScheduleMinute(hour, Number(event.target.value), period, boundary))}
+          className={selectClass}
+        >
+          {minutes.map((option) => (
+            <option key={option} value={option}>{String(option).padStart(2, "0")}</option>
+          ))}
+        </select>
+        <select
+          aria-label={`${boundary} period`}
+          aria-describedby="arrival-preview"
+          value={period}
+          onChange={(event) => onChange(toScheduleMinute(hour, minute, event.target.value === "PM" ? "PM" : "AM", boundary))}
+          className={selectClass}
+        >
+          <option value="AM">AM</option>
+          <option value="PM">PM</option>
+        </select>
+      </div>
+      {value === 1440 ? <p className="text-xs">Midnight at end of day</p> : null}
+    </fieldset>
+  );
+}
+
+export function ArrivalScheduleEditor({
+  date,
+  availability,
+  convertingLegacy = false,
+  isSaving,
+  onSave,
+}: {
+  date: string;
+  convertingLegacy?: boolean;
+  availability?: OperatorDayAvailability;
+  isSaving: boolean;
+  onSave: (update: OfferedArrivalUpdate) => void;
+}) {
+  const savedArrivals = availability?.arrivalMinutes;
+  const savedStart = availability?.startMinute ?? 540;
+  const savedEnd = savedStart + (availability?.durationMinutes ?? 120);
+  const savedDuration = availability?.sessionDurationMinutes ?? (convertingLegacy ? null : 30);
+  const [startMinute, setStartMinute] = useState(savedStart);
+  const [endMinute, setEndMinute] = useState(savedEnd);
+  const [duration, setDuration] = useState(
+    savedDuration === null ? "" : savedDuration === 20 || savedDuration === 30 ? String(savedDuration) : "custom",
+  );
+  const [customDuration, setCustomDuration] = useState(savedDuration === null ? "" : String(savedDuration));
+  const [interval, setInterval] = useState("");
+  const [manual, setManual] = useState<string | null>(
+    savedArrivals?.map(formatStartTimeValue).join(", ") ?? null,
+  );
+
+  let schedule: OfferedArrivalSchedule | undefined;
+  let error: string | undefined;
+  try {
+    if (!duration) throw new Error("Choose a Session Duration to preview the arrivals.");
+    const window = {
+      date, startMinute, endMinute,
+      sessionDurationMinutes: Number(duration === "custom" ? customDuration : duration),
+    };
+    const arrivalMinutes = manual === null
+      ? generateArrivalMinutes(window, interval === "" ? undefined : Number(interval))
+      : manual.trim().split(/[,\n]/).map((value) => {
+        const minute = parseStartTimeValue(value.trim());
+        if (minute === null) {
+          throw new Error("Enter arrival times as HH:MM, separated by commas or new lines.");
+        }
+        return minute;
+      });
+    schedule = normalizeOfferedArrivalSchedule({ ...window, arrivalMinutes });
+  } catch (validationError) {
+    error = validationError instanceof Error ? validationError.message : "Check the arrival schedule.";
+  }
+
+  return (
+    <form
+      className="mt-5 space-y-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (schedule && !isSaving) {
+          const { arrivalMinutes, endMinute, sessionDurationMinutes, startMinute } = schedule;
+          onSave({
+            arrivalMinutes, endMinute, sessionDurationMinutes, startMinute, mode: "available",
+            ...(convertingLegacy ? { confirmLegacyConversion: true } : {}),
+          });
+        }
+      }}
+    >
+      <fieldset disabled={isSaving} className="space-y-4">
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <ScheduleTimeSelect
+            boundary="Start Time"
+            savedMinute={savedStart}
+            value={startMinute}
+            onChange={setStartMinute}
+          />
+          <ScheduleTimeSelect
+            boundary="End Time"
+            savedMinute={savedEnd}
+            value={endMinute}
+            onChange={setEndMinute}
+          />
+          <label className="space-y-1 text-sm font-medium">
+            <span className="block">Session Duration</span>
+            <select value={duration} onChange={(event) => setDuration(event.target.value)}
+              className={scheduleInputClass} aria-describedby="arrival-preview">
+              {convertingLegacy ? <option value="" disabled>Choose a duration</option> : null}
+              <option value="20">20 minutes</option>
+              <option value="30">30 minutes</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+        </div>
+        {duration === "custom" ? (
+          <label className="block space-y-1 text-sm font-medium">
+            <span className="block">Custom Session Duration (minutes)</span>
+            <input type="number" min={20} max={480} step={1} value={customDuration}
+              onChange={(event) => setCustomDuration(event.target.value)} className={scheduleInputClass}
+              aria-describedby="arrival-preview" />
+          </label>
+        ) : null}
+        <details className="space-y-3 text-sm">
+          <summary className="cursor-pointer font-medium">Arrival options</summary>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={manual !== null} onChange={(event) => {
+              setManual(event.target.checked
+                ? schedule?.arrivalMinutes.map(formatStartTimeValue).join(", ") ?? ""
+                : null);
+            }} />
+            Edit arrival times manually
+          </label>
+          {manual === null ? (
+            <label className="block space-y-1">
+              <span className="block">Arrival Interval (minutes)</span>
+              <input type="number" min={20} step={1} value={interval} onChange={(event) => setInterval(event.target.value)}
+                placeholder="Same as Session Duration" className={scheduleInputClass}
+                aria-describedby="arrival-preview" />
+            </label>
+          ) : (
+            <label className="block space-y-1">
+              <span className="block">Arrival times (HH:MM, comma separated)</span>
+              <textarea rows={2} value={manual} onChange={(event) => setManual(event.target.value)}
+                className={scheduleInputClass} aria-describedby="arrival-preview" />
+            </label>
+          )}
+        </details>
+      </fieldset>
+      <p id="arrival-preview" aria-live="polite" className={error ? "text-sm text-red-700" : "text-sm"}>
+        {schedule ? (
+          <>Offered arrivals (Eastern Time) {schedule.arrivalMinutes.map(formatClockTime).join(", ")}</>
+        ) : error}
+      </p>
+      <button type="submit" disabled={isSaving || !schedule}
+        className="min-h-11 rounded-full bg-[#2F4A35] px-4 py-2 text-sm font-medium text-[#FFF8EA] disabled:opacity-60">
+        {convertingLegacy ? "Save arrivals and replace public hours" : "Save arrival schedule"}
+      </button>
+    </form>
+  );
+}
+
 export function MonthCalendar({
+  explicitMode = false,
   initialAvailability,
   todayIso,
 }: MonthCalendarProps) {
@@ -351,6 +578,8 @@ export function MonthCalendar({
   const [saveError, setSaveError] = useState<AvailabilitySaveError | null>(
     null,
   );
+  const [editPublicHours, setEditPublicHours] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const saveInProgress = useRef(false);
   const calendarWeeks = buildCalendarWeeks(displayMonth);
   const monthDates = calendarWeeks.flatMap(getSelectableDates);
@@ -375,9 +604,22 @@ export function MonthCalendar({
         selectedDates[0],
       )
     : null;
+  const convertingLegacy = explicitMode && selectedDayAvailability?.mode === "available" &&
+    selectedDayAvailability.arrivalMinutes === undefined;
+  const canEditArrivalSchedule = selectedCount === 1 &&
+    (explicitMode || selectedDayAvailability?.mode !== "available" ||
+      selectedDayAvailability.arrivalMinutes !== undefined);
+  const editArrivalSchedule = canEditArrivalSchedule && (explicitMode || !editPublicHours);
+  const hasExplicitSelection = selectedDates.some(
+    (date) => dayAvailability[date]?.arrivalMinutes !== undefined,
+  );
   const selectedDayStateLabel =
     selectedDayAvailability?.mode === "available"
-      ? selectedDayWindow
+      ? selectedDayAvailability.arrivalMinutes
+        ? "Arrival schedule saved"
+        : convertingLegacy
+        ? "Needs an arrival schedule"
+        : selectedDayWindow
         ? `Available, ${formatClockTime(selectedDayWindow.startMinute)}–${formatClockTime(selectedDayWindow.endMinute)}`
         : "Available"
       : "Blocked";
@@ -399,6 +641,7 @@ export function MonthCalendar({
 
   async function updateSelectedDayAvailability(
     mode: AvailabilityUpdate["mode"],
+    offeredUpdate?: OfferedArrivalUpdate,
   ) {
     if (selectedCount === 0 || saveInProgress.current) {
       return;
@@ -406,7 +649,10 @@ export function MonthCalendar({
 
     let update: AvailabilityUpdate;
 
-    if (mode === "available") {
+    if (offeredUpdate) {
+      update = offeredUpdate;
+    } else if (mode === "available") {
+      if (explicitMode) return;
       if (
         selectedStartMinute === null ||
         selectedDurationMinutes === null ||
@@ -432,8 +678,10 @@ export function MonthCalendar({
     saveInProgress.current = true;
     setIsSaving(true);
     setSaveError(null);
+    setScheduleError(null);
 
     try {
+      const savedDays: OperatorAvailability = {};
       const result = await saveSelectedDateAvailability(
         datesToUpdate,
         update,
@@ -446,7 +694,19 @@ export function MonthCalendar({
             method: "POST",
           });
 
-          return response.ok;
+          if (!response.ok) {
+            if (response.status === 409 || (offeredUpdate && response.status === 400)) {
+              const body = await response.json() as { error: string };
+              setScheduleError(body.error);
+            }
+            return false;
+          }
+
+          const body = await response.json() as { availability: OperatorAvailability };
+          const saved = body.availability[dateToUpdate];
+          if (!saved) return false;
+          savedDays[dateToUpdate] = saved;
+          return true;
         },
       );
 
@@ -454,7 +714,7 @@ export function MonthCalendar({
         setDayAvailability((current) => {
           const nextAvailability = { ...current };
           for (const confirmedDate of result.confirmedDates) {
-            nextAvailability[confirmedDate] = { ...update };
+            nextAvailability[confirmedDate] = savedDays[confirmedDate];
           }
           return nextAvailability;
         });
@@ -476,6 +736,7 @@ export function MonthCalendar({
       } else if (update.mode === "available") {
         setSelectionWindowKind("common");
       } else {
+        setEditPublicHours(false);
         setSelectionWindowKind("none");
         setSelectedStartTime("");
         setSelectedDurationMinutes(null);
@@ -491,9 +752,13 @@ export function MonthCalendar({
       return;
     }
 
-    const nextSelectedDates = updateSelectedDates(selectedDates, action);
+    const nextSelectedDates = explicitMode && action.type === "toggle"
+      ? selectedDates.includes(action.date) ? [] : [action.date]
+      : updateSelectedDates(selectedDates, action);
 
     setSaveError(null);
+    setScheduleError(null);
+    setEditPublicHours(false);
     setSelectedDates(nextSelectedDates);
     setWindowDraftForDates(nextSelectedDates);
   }
@@ -567,17 +832,19 @@ export function MonthCalendar({
         </li>
       </ul>
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D8CDBA] bg-white px-3 py-3 sm:px-4">
-        <button
-          type="button"
-          onClick={() =>
-            changeSelectedDates({ type: "add", dates: monthDates })
-          }
-          disabled={isSaving}
-          className="min-h-11 rounded-full border border-[#CFC3AE] bg-white px-4 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60"
-          aria-label={`Select all dates in ${formatMonthLabel(displayMonth)}`}
-        >
-          Select month
-        </button>
+        {!explicitMode ? (
+          <button
+            type="button"
+            onClick={() =>
+              changeSelectedDates({ type: "add", dates: monthDates })
+            }
+            disabled={isSaving}
+            className="min-h-11 rounded-full border border-[#CFC3AE] bg-white px-4 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60"
+            aria-label={`Select all dates in ${formatMonthLabel(displayMonth)}`}
+          >
+            Select month
+          </button>
+        ) : null}
         <p
           aria-live="polite"
           aria-atomic="true"
@@ -601,7 +868,7 @@ export function MonthCalendar({
               </div>
             ))}
           </div>
-          <div aria-hidden="true" className="hidden w-24 shrink-0 sm:block" />
+          {!explicitMode ? <div aria-hidden="true" className="hidden w-24 shrink-0 sm:block" /> : null}
         </div>
         <div className="space-y-3">
           {calendarWeeks.map((week, weekIndex) => {
@@ -627,7 +894,10 @@ export function MonthCalendar({
                     const isSelected =
                       cell.isoDate !== null &&
                       selectedDates.includes(cell.isoDate);
-                    const stateLabel = isBlocked ? "Blocked" : "Available";
+                    const stateLabel = isBlocked
+                      ? "Blocked"
+                      : dayState?.arrivalMinutes ? "Schedule saved"
+                        : explicitMode ? "Needs arrival schedule" : "Available";
 
                     if (cell.dayNumber === null) {
                       return (
@@ -694,17 +964,19 @@ export function MonthCalendar({
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    changeSelectedDates({ type: "add", dates: weekDates })
-                  }
-                  disabled={isSaving}
-                  className="min-h-11 shrink-0 rounded-full border border-[#CFC3AE] bg-white px-3 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60 sm:w-24"
-                  aria-label={`Select week ${firstWeekDate} through ${lastWeekDate}`}
-                >
-                  Select week
-                </button>
+                {!explicitMode ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      changeSelectedDates({ type: "add", dates: weekDates })
+                    }
+                    disabled={isSaving}
+                    className="min-h-11 shrink-0 rounded-full border border-[#CFC3AE] bg-white px-3 py-2 text-sm font-medium text-[#4F4B3F] transition hover:border-[#2F4A35] hover:text-[#2B2922] disabled:cursor-wait disabled:opacity-60 sm:w-24"
+                    aria-label={`Select week ${firstWeekDate} through ${lastWeekDate}`}
+                  >
+                    Select week
+                  </button>
+                ) : null}
               </div>
             );
           })}
@@ -726,7 +998,7 @@ export function MonthCalendar({
                   : formatSelectedDateCount(selectedCount)}
               </p>
               {selectedDateLabel ? (
-                <p className="text-sm font-medium text-[#2B2922]">
+                <p role="status" className="text-sm font-medium text-[#2B2922]">
                   Current: {selectedDayStateLabel}
                 </p>
               ) : null}
@@ -740,83 +1012,105 @@ export function MonthCalendar({
               Clear selection
             </button>
           </div>
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <label
-                htmlFor="availability-start-time"
-                className="block text-sm font-medium text-[#2B2922]"
-              >
-                Start time
-              </label>
-              <input
-                id="availability-start-time"
-                type="time"
-                value={selectedStartTime}
-                onChange={(event) => {
-                  setSelectedStartTime(event.target.value);
-                  setSaveError(null);
-                }}
-                disabled={isSaving}
-                aria-describedby="availability-window-preview"
-                className="min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:cursor-wait disabled:opacity-60"
+          {editArrivalSchedule ? (
+            <>
+              {convertingLegacy ? (
+                <p className="mt-3 text-sm">Choose a session duration and review the arrivals before replacing these public hours.</p>
+              ) : !explicitMode ? (
+                <p className="mt-3 text-sm">Saved arrivals become available to guests after arrival scheduling is enabled.</p>
+              ) : null}
+              <ArrivalScheduleEditor
+                key={`${selectedDates[0]}-${selectedDayAvailability?.mode}`}
+                convertingLegacy={convertingLegacy}
+                date={selectedDates[0]}
+                availability={selectedDayAvailability ?? undefined}
+                isSaving={isSaving}
+                onSave={(update) => updateSelectedDayAvailability("available", update)}
               />
-            </div>
-            <div className="space-y-2">
-              <label
-                htmlFor="availability-duration"
-                className="block text-sm font-medium text-[#2B2922]"
+            </>
+          ) : explicitMode || hasExplicitSelection ? (
+            <p className="mt-4 text-sm">Select one date to edit its arrival schedule.</p>
+          ) : (
+            <>
+              <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <label
+                    htmlFor="availability-start-time"
+                    className="block text-sm font-medium text-[#2B2922]"
+                  >
+                    Start time
+                  </label>
+                  <input
+                    id="availability-start-time"
+                    type="time"
+                    value={selectedStartTime}
+                    onChange={(event) => {
+                      setSelectedStartTime(event.target.value);
+                      setSaveError(null);
+                    }}
+                    disabled={isSaving}
+                    aria-describedby="availability-window-preview"
+                    className="min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:cursor-wait disabled:opacity-60"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label
+                    htmlFor="availability-duration"
+                    className="block text-sm font-medium text-[#2B2922]"
+                  >
+                    Window duration
+                  </label>
+                  <select
+                    id="availability-duration"
+                    value={selectedDurationMinutes ?? ""}
+                    onChange={(event) => {
+                      setSelectedDurationMinutes(
+                        event.target.value ? Number(event.target.value) : null,
+                      );
+                      setSaveError(null);
+                    }}
+                    disabled={isSaving}
+                    aria-describedby="availability-window-preview"
+                    className="min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:cursor-wait disabled:opacity-60"
+                  >
+                    <option value="">Select duration</option>
+                    {AVAILABILITY_DURATION_OPTIONS.map((durationMinutes) => (
+                      <option key={durationMinutes} value={durationMinutes}>
+                        {formatDurationOption(durationMinutes)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {selectionWindowKind === "mixed" ? (
+                <p
+                  role="status"
+                  className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+                >
+                  Selected dates have different availability. Choose one start
+                  time and duration to replace it.
+                </p>
+              ) : null}
+              <p
+                id="availability-window-preview"
+                aria-live="polite"
+                aria-atomic="true"
+                className="mt-4 text-sm font-medium text-[#2B2922]"
               >
-                Duration
-              </label>
-              <select
-                id="availability-duration"
-                value={selectedDurationMinutes ?? ""}
-                onChange={(event) => {
-                  setSelectedDurationMinutes(
-                    event.target.value ? Number(event.target.value) : null,
-                  );
-                  setSaveError(null);
-                }}
-                disabled={isSaving}
-                aria-describedby="availability-window-preview"
-                className="min-h-11 w-full rounded-2xl border border-[#CFC3AE] bg-white px-4 py-3 text-[#2B2922] outline-none transition focus:border-[#2F4A35] disabled:cursor-wait disabled:opacity-60"
-              >
-                <option value="">Select duration</option>
-                {AVAILABILITY_DURATION_OPTIONS.map((durationMinutes) => (
-                  <option key={durationMinutes} value={durationMinutes}>
-                    {formatDurationOption(durationMinutes)}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          {selectionWindowKind === "mixed" ? (
-            <p
-              role="status"
-              className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
-            >
-              Selected dates have different availability. Choose one start
-              time and duration to replace it.
-            </p>
-          ) : null}
-          <p
-            id="availability-window-preview"
-            aria-live="polite"
-            aria-atomic="true"
-            className="mt-4 text-sm font-medium text-[#2B2922]"
-          >
-            {selectedEndMinute !== null && selectedStartMinute !== null ? (
-              <>
-                Available {formatClockTime(selectedStartMinute)}–
-                {formatClockTime(selectedEndMinute)}
-              </>
-            ) : selectedStartMinute !== null &&
-              selectedDurationMinutes !== null ? (
-              "Choose a window that ends before midnight."
-            ) : (
-              "Choose a start time and duration."
-            )}
-          </p>
+                {selectedEndMinute !== null && selectedStartMinute !== null ? (
+                  <>
+                    Available {formatClockTime(selectedStartMinute)}–
+                    {formatClockTime(selectedEndMinute)}
+                  </>
+                ) : selectedStartMinute !== null &&
+                  selectedDurationMinutes !== null ? (
+                  "Choose a window that ends before midnight."
+                ) : (
+                  "Choose a start time and duration."
+                )}
+              </p>
+            </>
+          )}
           <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap">
             <button
               type="button"
@@ -826,15 +1120,33 @@ export function MonthCalendar({
             >
               Mark selected blocked
             </button>
-            <button
-              type="button"
-              onClick={() => updateSelectedDayAvailability("available")}
-              disabled={isSaving || !hasValidWindow}
-              className="inline-flex min-h-11 w-full items-center justify-center rounded-full bg-[#2F4A35] px-4 py-3 text-sm font-medium text-[#FFF8EA] transition-colors hover:bg-[#B86748] disabled:cursor-wait disabled:opacity-60 sm:w-auto"
-            >
-              Mark selected available
-            </button>
-            {saveError ? (
+            {!explicitMode && !editArrivalSchedule && !hasExplicitSelection ? (
+              <button
+                type="button"
+                onClick={() => updateSelectedDayAvailability("available")}
+                disabled={isSaving || !hasValidWindow}
+                className="inline-flex min-h-11 w-full items-center justify-center rounded-full bg-[#2F4A35] px-4 py-3 text-sm font-medium text-[#FFF8EA] transition-colors hover:bg-[#B86748] disabled:cursor-wait disabled:opacity-60 sm:w-auto"
+              >
+                Mark selected available
+              </button>
+            ) : null}
+            {!explicitMode && canEditArrivalSchedule && !hasExplicitSelection ? (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => {
+                  setEditPublicHours(!editPublicHours);
+                  setSaveError(null);
+                  setScheduleError(null);
+                }}
+                className="min-h-11 px-3 text-sm font-medium text-[#2F4A35] underline"
+              >
+                {editPublicHours ? "Edit an arrival schedule" : "Set current public hours"}
+              </button>
+            ) : null}
+            {scheduleError ? (
+              <p role="alert" className="text-sm text-red-700">{scheduleError}</p>
+            ) : saveError ? (
               <p
                 role="alert"
                 className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
