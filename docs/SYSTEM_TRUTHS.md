@@ -48,6 +48,13 @@ and fully contained in the window. A session may finish exactly at End Time.
 Replacing a legacy operating window in explicit mode requires owner
 confirmation under the shared date lock.
 
+Seasonal setup in explicit mode applies one schedule to the selected weekdays
+in a bounded date range. It previews new, configured, and blocked dates before
+saving and inserts schedules only for dates with no existing row. The save is
+atomic and requires a fresh preview if a selected date changes classification.
+Configured dates, individual overrides, blocks, and reservation records are
+preserved. Owners edit existing dates individually.
+
 Session dates and start minutes are farm-local wall-clock values in
 `America/New_York`. Preserve the chosen local date and time through persistence
 and display. End-of-day midnight is a finish boundary. Explicit offer validation

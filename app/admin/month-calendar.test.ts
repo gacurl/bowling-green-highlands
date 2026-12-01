@@ -15,6 +15,7 @@ import {
   MonthCalendar,
   parseStartTimeValue,
   saveSelectedDateAvailability,
+  SeasonalScheduleEditor,
   toScheduleMinute,
   type AvailabilityUpdate,
   updateSelectedDates,
@@ -446,6 +447,8 @@ test("explicit mode flags legacy rows and hides bulk selection controls", () => 
   assert.match(markup, /aria-label="2026-11-03, Needs arrival schedule, today"/);
   assert.match(markup, /aria-label="2026-11-04, Schedule saved"/);
   assert.doesNotMatch(markup, /Select month|Select week/);
+  assert.match(markup, /Set up a season/);
+  assert.doesNotMatch(CALENDAR_MARKUP, /Set up a season/);
 });
 
 test("legacy conversion prefills exact bounds and requires an owner-selected duration", () => {
@@ -460,4 +463,23 @@ test("legacy conversion prefills exact bounds and requires an owner-selected dur
   assert.match(markup, /<option value="" disabled="" selected="">Choose a duration/);
   assert.match(markup, /Choose a Session Duration to preview the arrivals/);
   assert.match(markup, /<button type="submit" disabled[^>]*>Save arrivals and replace public hours/);
+});
+
+test("seasonal setup defaults to weekends and requires dates before preview", () => {
+  const markup = renderToStaticMarkup(createElement(SeasonalScheduleEditor, {
+    isSaving: false, onBusyChange() {}, onSaved() {},
+  }));
+  assert.match(markup, /Season Start Date/);
+  assert.match(markup, /Season End Date/);
+  assert.equal((markup.match(/type="date" required/g) ?? []).length, 2);
+  assert.deepEqual(
+    (markup.match(/<input[^>]+>/g) ?? [])
+      .filter((input) => input.includes('type="checkbox"') && input.includes('checked=""'))
+      .map((input) => input.match(/aria-label="(\w+)"/)?.[1]),
+    ["Sunday", "Saturday"],
+  );
+  assert.match(markup, /<button type="submit" disabled[^>]*>Preview season/);
+  assert.doesNotMatch(markup, /Save season/);
+  assert.match(markup, /9:00 AM, 9:30 AM, 10:00 AM, 10:30 AM/);
+  assert.match(markup, /Edit arrival times manually/);
 });
